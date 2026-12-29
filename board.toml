@@ -108,7 +108,7 @@ SHIP_MODE = "FALSE"
 
 [payload]
 volume = "XIGUAESP"
-size_mib = 512
+size_mib = 176
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 loader = "firmware"
 title = "iOS"
@@ -181,8 +181,8 @@ confirm_titles = ["Erase Data, skip Hello, boot", "Erase Data, show Hello, boot"
 confirm_args = ["data-reset=1", "data-reset=2"]
 
 [payload.adt]
-# SM8550 chip_id = 33088 decimal = 0x8140 (hex string; devicetree.py parses base 16). Matches profile chip_id 33088.
-chip_id = "8140"
+# chip-id written into /chosen of the XNU ADT: iPhone17,2 reference ADT value 0x8142 (same as salami and v1 board.toml).
+chip_id = "8142"
 # 6 GiB owned window (0x180000000); 8 GiB failed to draw boot screen on reference SM8550 bring-up.
 owned_memory_size = "0x180000000"
 packed_data_ramdisk = true

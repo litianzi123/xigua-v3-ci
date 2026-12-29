@@ -9,10 +9,7 @@ on:
         default: true
       runner:
         description: "GitHub-hosted macOS runner label"
-        type: choice
-        options:
-          - macos-26-intel
-          - macos-26
+        type: string
         default: macos-26-intel
 
 permissions:
@@ -221,38 +218,32 @@ jobs:
           ./unixnu ipsw fetch -D ../device
 
           # Build EDK II BaseTools TianoCompress so ramdisk.py can encode uefi-chunks.
+          # mu_basecore uses GNUmakefile on macOS (Makefile is nmake-only).
           NCPU=$(sysctl -n hw.ncpu)
-          CC_SAFE="clang -Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types -Wno-error=int-conversion"
+          HA=X64
+          [ "$(uname -m)" = "arm64" ] && HA=AARCH64
           build_tc() {
             local src="$1" edk
             edk=$(cd "$src/../../.." && pwd)
-            if make -C "$src/TianoCompress" -j"$NCPU" CC="$CC_SAFE" EDK_TOOLS_PATH="$edk" PYTHON_COMMAND=python3; then return 0; fi
-            if make -C "$src" -j"$NCPU" CC="$CC_SAFE" EDK_TOOLS_PATH="$edk" PYTHON_COMMAND=python3; then return 0; fi
-            return 1
+            make -C "$src" -f GNUmakefile -j"$NCPU" \
+              PYTHON_COMMAND=python3 CC=clang CXX=clang++ \
+              EDK2_PATH="$edk" HOST_ARCH="$HA" EXTRA_OPTFLAGS="-Wno-error" \
+              TianoCompress
           }
-          SRC=$(find "$GITHUB_WORKSPACE/UniXNU" -type d -path "*/BaseTools/Source/C" 2>/dev/null | head -1 || true)
-          TC_BIN=""
-          if [ -n "$SRC" ]; then
-            echo "Building TianoCompress in $SRC"
-            build_tc "$SRC" || echo "::warning::in-tree BaseTools build failed, trying mu_basecore fallback"
-          fi
-          if [ -z "$SRC" ] || ! find "$GITHUB_WORKSPACE/UniXNU" -name TianoCompress -type f 2>/dev/null | grep -q .; then
+          SRC=$(find "$GITHUB_WORKSPACE" -type d -path "*/BaseTools/Source/C" 2>/dev/null | head -1 || true)
+          if [ -z "$SRC" ] || ! build_tc "$SRC"; then
             echo "Cloning mu_basecore to build TianoCompress"
             rm -rf "$RUNNER_TEMP/mu_basecore"
             git clone --depth 1 https://github.com/microsoft/mu_basecore.git "$RUNNER_TEMP/mu_basecore"
             SRC="$RUNNER_TEMP/mu_basecore/BaseTools/Source/C"
             build_tc "$SRC"
           fi
-          TC_BIN=""
-          for cand in $(find "$GITHUB_WORKSPACE/UniXNU" "$RUNNER_TEMP/mu_basecore" -name TianoCompress -type f 2>/dev/null || true); do
-            if [ -x "$cand" ]; then TC_BIN="$cand"; break; fi
-          done
-          if [ -z "$TC_BIN" ] && [ -n "$SRC" ]; then
-            for cand in "$SRC/bin/TianoCompress" "$(cd "$SRC/../../.." && pwd)/BaseTools/bin/TianoCompress" "$(cd "$SRC/../../.." && pwd)/BaseTools/Source/C/bin/TianoCompress"; do
-              if [ -f "$cand" ]; then chmod +x "$cand"; TC_BIN="$cand"; break; fi
-            done
+          TC_BIN="$SRC/bin/TianoCompress"
+          if [ ! -x "$TC_BIN" ]; then
+            TC_BIN=$(find "$(dirname "$SRC")" -name TianoCompress -type f -perm -u+x 2>/dev/null | head -1 || true)
           fi
-          [ -n "$TC_BIN" ] || { echo "::error::TianoCompress binary not found after build"; exit 1; }
+          [ -n "$TC_BIN" ] && [ -f "$TC_BIN" ] || { echo "::error::TianoCompress binary not found after build"; exit 1; }
+          "$TC_BIN" 2>&1 | head -3 || true
           HB=$(brew --prefix)
           sudo mkdir -p /usr/local/bin "$HB/bin"
           sudo cp "$TC_BIN" /usr/local/bin/TianoCompress
@@ -260,7 +251,6 @@ jobs:
           sudo cp "$TC_BIN" "$HB/bin/TianoCompress"
           sudo chmod 755 "$HB/bin/TianoCompress"
           hash -r
-          command -v TianoCompress
           echo "TianoCompress: $(command -v TianoCompress)"
 
           DATA_SEED="$GITHUB_WORKSPACE/UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27/runtime/data.dbr"
@@ -269,59 +259,20 @@ jobs:
           ./unixnu build kernel payload -D ../device --uefi ../Mu-Silicium "${args[@]}" 2>&1 | tee ../ci-build.log
 
       - name: pack and verify boot images (v3 full + menufw)
-        working-directory: UniXNU
-        env:
-          UNIXNU_UNIQUE_CHIP_ID: d8d142c4b589513e
-          UNIXNU_UEFI: ${{ github.workspace }}/Mu-Silicium
-          UNIXNU_DEVICE: ${{ github.workspace }}/device
         run: |
           set -e
-          mkdir -p ../out
+          export PATH="$(brew --prefix)/bin:$(brew --prefix)/opt/llvm/bin:$PATH"
+          mkdir -p out
           PAYLOAD_IMG="$GITHUB_WORKSPACE/UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27/payload/payload.img"
           ls -lh "$PAYLOAD_IMG"
-          ./unixnu bootimg -D ../device --uefi ../Mu-Silicium \
-            --fd ../device/prebuilt/SILICIUM_UEFI.fd \
-            --dtb ../device/prebuilt/pja110.dtb \
-            --ramdisk "$PAYLOAD_IMG" \
-            -o ../out/xigua-v3-boot.img
-          cp ../out/boot.json ../out/xigua-v3-boot.json
-
-          ./unixnu bootimg -D ../device --uefi ../Mu-Silicium \
-            --fd ../device/prebuilt/SILICIUM_UEFI.fd \
-            --dtb ../device/prebuilt/pja110.dtb \
-            --ramdisk none \
-            -o ../out/xigua-v3-menufw.img
-          cp ../out/boot.json ../out/xigua-v3-menufw.json
-
-          (cd ../out && shasum -a 256 xigua-v3-boot.img xigua-v3-menufw.img > SHA256SUMS.txt)
-
-          python3 - <<'PY'
-          import json, pathlib, struct, zlib
-          out = pathlib.Path('../out')
-          for name in ('xigua-v3-boot.img', 'xigua-v3-menufw.img'):
-              data = (out / name).read_bytes()
-              assert data[:8] == b'ANDROID!', name
-              kernel_size, ramdisk_size, _, header_size = struct.unpack_from('<4I', data, 8)
-              version = struct.unpack_from('<I', data, 40)[0]
-              assert version == 4, (name, version)
-              assert kernel_size > 0 and ramdisk_size == 0, (name, kernel_size, ramdisk_size)
-              assert struct.unpack_from('<I', data, 20)[0] == 1584, struct.unpack_from('<I', data, 20)[0]
-              page = 4096
-              start = page * max(1, -(-header_size // page))
-              kernel = data[start:start + kernel_size]
-              unpacker = zlib.decompressobj(16 + zlib.MAX_WBITS)
-              dec = unpacker.decompress(kernel)
-              assert unpacker.eof and unpacker.unused_data, name
-              assert unpacker.unused_data[:4] == b'\xd0\x0d\xfe\xed', 'appended DTB missing'
-              assert dec[:4] != b'\x00\x00\x00\x00'
-              if name == 'xigua-v3-boot.img':
-                  assert dec[0x300150:0x300158] == b'UNXNFAT1', 'UNXNFAT1 missing after shim+FD'
-                  import hashlib
-                  fd_sha = hashlib.sha256(dec[0x150:0x300150]).hexdigest()
-                  assert fd_sha == 'ab164641587d5fd8d8e15ad460312584e01900dc0aeb0e6c76f348e2838bba9d', fd_sha
-                  print('verified embedded payload UNXNFAT1 @ 0x300150, FD sha256 OK')
-              print(name, 'size=', len(data), 'kernel_size=', kernel_size, 'image_size=', hex(struct.unpack('<Q', dec[0x10:0x18])[0]))
-          PY
+          command -v TianoCompress
+          command -v llvm-objcopy
+          python3 "$GITHUB_WORKSPACE/device/scripts/pack-xigua-boot.py" \
+            --unixnu "$GITHUB_WORKSPACE/UniXNU" \
+            --uefi "$GITHUB_WORKSPACE/Mu-Silicium" \
+            --device "$GITHUB_WORKSPACE/device" \
+            --payload "$PAYLOAD_IMG" \
+            --out "$GITHUB_WORKSPACE/out"
 
       - uses: actions/cache/save@v4
         if: always() && steps.data-cache.outputs.cache-hit != 'true' && hashFiles('UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27/runtime/data.dbr') != ''
@@ -345,7 +296,6 @@ jobs:
             out/xigua-v3-menufw.json
             out/SHA256SUMS.txt
             ${{ env.WORK }}/payload/payload.json
-            ${{ env.WORK }}/payload/payload.img.menu.json
 
       - name: upload logs
         if: always()
