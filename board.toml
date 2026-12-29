@@ -1,0 +1,277 @@
+schema_version = 2
+
+# OnePlus Ace 2 Pro PJA110 (xigua v3), SM8550, iOS 27.0.1 (24A446).
+# Derived from UniXNU-salami @ 27457c5e56785e0d68a6696026cc7615f6155ca1 (itself from UniXNU-aston / UniXNU-sheng).
+# Kit name stays "sheng", argument prefixes stay "sheng-*" / "aston-*" because shared scripts address them by those names.
+# First stage: CPU-display safe profile, real Data seed + runtime, panic screen enabled, boot header v4 with
+# embedded uefi-chunks (UNXNFAT1) ramdisk. fastboot boot (RAM only) for trial; never flash userdata.
+
+[board]
+name = "xigua"
+soc = "SM8550"
+description = "OnePlus Ace 2 Pro PJA110 xigua v3 (iOS 27.0.1 24A446)"
+kit = "sheng"
+soc_source = "sm8550"
+os_profile = "ios-27.0.1-24A446"
+
+[userdata]
+# Layout-only placeholder (32 GiB, 4096-byte sectors). The phone currently has NO GPT partition named "unixnu".
+# This project never writes GPT or userdata; first-stage trial uses `fastboot boot` in RAM only.
+partition = "unixnu"
+first_lba = 104857600
+last_lba = 113246207
+lba_bytes = 4096
+
+[kernel]
+defconfig = "xigua_ios27_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/ios.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+# The reference 24A446 archive chain. build-gop-legacy-display-27.py builds the board objects (touch, keys, brightness, battery,
+# CPU frequency, GPU power) and links them against the original families of this fileset. fetch-sheng-dts.py and the prepare-sheng-*
+# generators still read the reference board's devicetree for the GPU inputs (the same kalama GPU and GMU nodes).
+archives = [
+  "prepare-aston-ramblock.py",
+  # Before any storage step: component:ShengUfs runs build-sheng-source-storage.py without --policy-dir.
+  "stage-aston-root-policies.py scripts/policies/ios-27.0.1-24A446",
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "component:ShengUfs",
+  "build-sheng-source-storage.py --policy-dir scripts/policies/ios-27.0.1-24A446",
+  "component:RamBlock",
+  "component:Adreno740",
+  "fetch-sheng-dts.py",
+  "fetch-adreno-inputs.py",
+  "prepare-sheng-gmu.py",
+  "prepare-sheng-gpu-smmu.py",
+  "prepare-sheng-gmu-votes.py",
+  "build-adreno740-kits.py",
+  # The IOAcceleratorES ABI of this kernelcache, before the accelerator builder seeds the iPad record.
+  "stage-aston-accelerator-abi.py",
+  "build-adreno740-accelerator.py",
+  "component:AppleKeyStoreState",
+  "build-gop-legacy-display-27.py",
+  "build-fileset-release-reference.py --tree . --lto",
+]
+
+[kernel.prelink]
+# The profile's roots plus the USB device and host stacks (the reference board's list; the SoC's USB controller is the same).
+# The iPhone17,2 fileset has no com.apple.iokit.IOHIDEventDriver bundle (the class ships in IOHIDFamily).
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily",
+  "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOUSBDeviceFamily", "com.apple.driver.AppleUSBXDCI", "com.apple.driver.AppleUSBDeviceMux",
+  "com.apple.iokit.IOUSBHostFamily", "com.apple.driver.usb.AppleUSBXHCI", "com.apple.driver.usb.AppleUSBHub",
+  "com.apple.driver.usb.AppleUSBHostCompositeDevice", "com.apple.driver.usb.IOUSBHostHIDDevice", "com.apple.iokit.IOUSBMassStorageDriver",
+  "com.apple.iokit.IOSCSIArchitectureModelFamily", "com.apple.iokit.IOSCSIBlockCommandsDevice",
+  "!com.apple.driver.AppleOnboardSerial", "!com.apple.driver.AppleSMC",
+]
+
+[firmware]
+# Mu-Silicium salamiPkg (Project-Silicium/Mu-Silicium 147965d; UEFI status: display, UFS, side buttons, USB device mode working)
+# with the UniXNU modules added by firmware/mu-silicium-salami.patch. Build: ./unixnu build firmware --uefi ../Mu-Silicium
+config = "pja110"
+dsc = "Platforms/OnePlus/salamiPkg/salami.dsc"
+fd = "Build/salamiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+# PACKAGES_PATH: Mu-Silicium 147965d Platforms/OnePlus/salamiPkg/DeviceBuild.py PackagesPath, plus UniXNUPkg ({tree}/package) and
+# DarwinBootPkg ({tree}/drivers/DarwinBoot) that firmware/mu-silicium-salami.patch adds to the DSC and FDF.
+packages = [
+  "{uefi}",
+  "{uefi}/Platforms/OnePlus",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium",
+  "{uefi}/Silicium-ACPI",
+  "{uefi}/Silicium-ACPI/Platforms/OnePlus",
+  "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
+]
+
+[firmware.defines]
+# What Mu-Silicium's build_uefi.py and salamiPkg/DeviceBuild.py pass (BLD_*_ values); FD_BASE/SIZE/BLOCKS come from unixnu.
+DEVICE_MODEL = "xigua"
+ENABLE_SECUREBOOT = 0
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+
+[payload]
+volume = "XIGUAESP"
+size_mib = 512
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
+loader = "firmware"
+title = "iOS"
+dram_size = "0x80000000"
+skip_setup_tool = "scripts/seed-data-skip-setup.py"
+panic_screen = true
+timeout = 10
+# CPU-display first-boot profile (GPU addon / touch / Wi-Fi / BT / ADSP arguments intentionally off until measured on PJA110).
+kernel_args = [
+  "-v", "serial=3", "debug=0x14e",
+  "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
+  "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1",
+  "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=3", "offline-legacy-pm=1", "offline-legacy-validate=1",
+  "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4",
+  "offline-key-events=1", "sheng-aks=1", "offline-hid-input=1",
+  "offline-hid-home=1", "sheng-buttons=1", "sheng-log=1",
+  "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1",
+  "armcpu-edge=1", "sheng-data-persist=2", "log-sys=1",
+  "log-power=1", "sheng-usb=1", "sheng-cpufreq=4",
+  "no-lc=1", "vsync=60", "vsync-fixed=1",
+  "sheng-disable-watchdogd=1", "sheng-lite=1",
+]
+text_fixups = [
+  "VirtualAudio,1460b4,73170036,1f2003d5",
+  "VirtualAudio,10e468,49140036,1f2003d5",
+  "VirtualAudio,10e6e4,000600b7,30000014",
+  "VirtualAudio,35ae74,c0010036,1f2003d5",
+  "VirtualAudio,173350,801d0035,1f2003d5",
+  "VirtualAudio,1464e0,81870054,1f2003d5",
+  "VirtualAudio,31caac,f80a0994,000080d2",
+  # Bluetooth audio (sheng-bt-audio=1): when one of the plug-in's two accessory listeners fails, its error handler makes it again at once
+  # and without end (error 37, "Operation already in progress", 500 times a second in the December logs). These drop the two calls, so a
+  # listener that failed stays down; the first start (4c874, 4c894) is not touched. Read from 24A446's BTAudioHALPlugin.
+  "BTAudioHALPlugin,4e898,edf8ff97,1f2003d5",
+  "BTAudioHALPlugin,4e060,54fbff97,1f2003d5",
+  # The plug-in announced "hearing settings changed" ('spme') after every route change, changed or not. VirtualAudio answers with a new
+  # route ("System audio effects settings update"), and so on: 134 rebuilds, until audiomxd's 10 s watchdog killed it (phone log
+  # 2026-12-28 23:07 to 23:09). The setter still stores the value, and VirtualAudio can still read it; only the announcement goes
+  # (tail call to ret, after the frame is gone).
+  "BTAudioHALPlugin,3a104,46940014,c0035fd6",
+  # The AirPods' own volume. The plug-in offers "software volume" ('swsp') and VirtualAudio then told the AirPods to stay at full
+  # ("VA will drive SW volume"), but its software volume step is not there ("software volume command expired"), so they stayed at 100%
+  # (phone log 2026-12-28). HasProperty now answers no, and the volume that iOS already sends counts.
+  "BTAudioHALPlugin,5b70,00ed4439,00008052",
+  # The microphone and camera dot. With the iPhone's product-id (below) iOS takes this phone for one whose dot is drawn by secure hardware;
+  # SpringBoard then made a CASecureIndicatorLayer that QuartzCore refuses with an exception, and crashed until iOS restarted the phone
+  # (crash report 2026-12-29 00:50). SpringBoard's +_supportsSecureIndicator now answers no, and QuartzCore's CADeviceSupportsMedina stays
+  # no (its once block returns at once), so the ordinary dot is drawn, as without the product-id.
+  "dyld_shared_cache_arm64e.36,49b33d8,00816f39,00008052",
+  "dyld_shared_cache_arm64e.01,433f248,7f2303d5,c0035fd6",
+]
+
+[payload.runtime]
+tool = "scripts/build-boot-runtime.py"
+data_seed_tool = "scripts/make-data-seed.py"
+target = "ios27"
+build = "24A446"
+data_gib = 14
+skip_setup = true
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+wallpapers = []
+gpu_addon = false
+
+[payload.install]
+title = "Install and boot"
+confirm = "ERASE all iOS user data and install again?"
+confirm_titles = ["Erase Data, skip Hello, boot", "Erase Data, show Hello, boot"]
+# RamBlock reads data-reset (UniXNU 47ec6a5); BootWatchdogPolicy.c reads it too.
+confirm_args = ["data-reset=1", "data-reset=2"]
+
+[payload.adt]
+# SM8550 chip_id = 33088 decimal = 0x8140 (hex string; devicetree.py parses base 16). Matches profile chip_id 33088.
+chip_id = "8140"
+# 6 GiB owned window (0x180000000); 8 GiB failed to draw boot screen on reference SM8550 bring-up.
+owned_memory_size = "0x180000000"
+packed_data_ramdisk = true
+persistent_data = true
+unique_chip_id = "required"
+
+[bootimg]
+# Firmware DTB appended after gzip(BootShim + FD + UNXNFAT1 payload): v1-verified PJA110 DTB with cont_splash_region.
+dtb = "prebuilt/pja110.dtb"
+max_image_bytes = 536870912
+
+[bootimg.image]
+header_version = 4
+base = 0x00000000
+kernel_offset = 0x00008000
+tags_offset = 0x01e00000
+pagesize = 4096
+append_dtb = true
+requires_kernel_header = true
+kernel_compression = "gzip"
+ramdisk_compression = "uefi-chunks"
+embed_ramdisk_in_kernel = true
+
+[device_tree]
+source = "device:dts/xigua.dts"
+include_dirs = ["soc:dts"]
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengPreflight", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal"]
+
+[adt.product.string]
+# The iPad model override of the iPadOS chain (J120AP) is left out: the profile's iPhone17,2 identity stands.
+artwork-display-gamut = "sRGB"
+
+[adt.product.u32]
+thin-bezel = 1
+
+[adt.product.bytes]
+# The iPhone17,2's own product ID (Apple's DeviceTree.d94ap, 24A446). Without it MobileGestalt reports "invalid product id" and VirtualAudio
+# takes the phone for an unknown device: it makes no haptics device, com.apple.audio.hapticd stops, and each vibration an app asks for waits
+# six seconds (phone log 2026-12-29). sheng-product-id=0 removes it at boot (FuxiHapticsProbe.cpp).
+product-id = "4fcb57a0bb4e68fc2ae70383735295e2a9bc6919"
+# The screen's corner radius in points (u32 radius, u32 1): the profile's 62 is the iPhone 16 Pro Max's. The OnePlus 11's corners are
+# tighter, and with 62 an app's launch zoom left the wallpaper showing in all four corners (2026-12-04). 36 is a first estimate (about
+# 89 scanout pixels after the 1320 -> 1080 scaling); adjust until the zoom's corners meet the glass.
+display-corner-radius = "2400000001000000"
+
+# The tuning set VirtualAudio loads: /Library/Audio/Tunings/AID8017 is the iPhone17,2's, as in Apple's own tree. Without the ID it
+# looked for set 0, its start-up ended in "Need valid DSPConfig for webcam recording" and iOS had no audio device (2026-12-28).
+
+[adt.product.audio.u32]
+acoustic-id = 8017
+
+# MobileGestalt camera-flash, which the flashlight button needs. The button's work is done by AppSync's Flashlight.m and
+# package/FuxiFlashProbe.cpp; with sheng-flash=0 iOS is told that there is no flashlight.
+
+[adt.product.camera.u32]
+flash = 1
+
+[adt.defaults.u32]
+sleep-disabled = 1
+# No Apple PMGR or SEP: report a virtual platform, so AMFI does not wait for an ApplePMGRNub (as the reference board).
+vmm-present = 1
+# memory/64K + 1024 for the owned 4864 MiB (the reference value).
+"kern.maxvnodes" = 78848
+
+[adt.chosen.u32]
+# SM8550 has no CTRR.
+kernel-ctrr-to-be-enabled = 0
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+# MobileGestalt ringer-switch is true where this property exists (libMobileGestalt of 24A446; the value is not read). With it iOS treats
+# the alert slider as the ring/silent switch. function-button_ringeren would mean the Action button instead, so it stays out.
+
+[adt.buttons.bytes]
+function-button_ringerab = "00000000"
+
+[adt.buttons.u32]
+home-button-type = 2
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ios-27.0.1-24A446" = "xigua_ios27_defconfig"
+
