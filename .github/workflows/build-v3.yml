@@ -201,6 +201,15 @@ jobs:
             ${{ env.WORK }}/runtime/inputs.json
           key: ${{ steps.seed-key.outputs.key }}
 
+      - uses: actions/cache/restore@v4
+        id: os-dmg-cache
+        with:
+          path: |
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg.json
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg.aea.json
+          key: xigua-os-dmg-24A446-043-69909-664-v1
+
       - name: kernel, runtime Data seed and payload
         working-directory: UniXNU
         env:
@@ -216,6 +225,12 @@ jobs:
           ./unixnu defconfig xigua_ios27_defconfig -D ../device
           ./unixnu fetch -D ../device
           ./unixnu ipsw fetch -D ../device
+
+          # UniXNU 00f47f6's runtime.py refuses to create a missing Data seed itself (and its error hint
+          # omits --build and passes a .dmg path to a script that needs a mount directory). Create it here
+          # with passwordless sudo via os_mount + make-data-seed.py; later ./unixnu build reuses it.
+          ./unixnu tree -D ../device
+          python3 ../device/scripts/prepare-data-seed.py --unixnu . --device ../device
 
           # Build EDK II BaseTools TianoCompress so ramdisk.py can encode uefi-chunks.
           # mu_basecore uses GNUmakefile on macOS (Makefile is nmake-only).
@@ -281,6 +296,15 @@ jobs:
             ${{ env.WORK }}/runtime/data.dbr
             ${{ env.WORK }}/runtime/inputs.json
           key: ${{ steps.seed-key.outputs.key }}
+
+      - uses: actions/cache/save@v4
+        if: always() && steps.os-dmg-cache.outputs.cache-hit != 'true' && hashFiles('UniXNU/out/ipsw/24A446/043-69909-664.dmg') != ''
+        with:
+          path: |
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg.json
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg.aea.json
+          key: xigua-os-dmg-24A446-043-69909-664-v1
 
       - name: upload xigua-v3-images
         if: success()
