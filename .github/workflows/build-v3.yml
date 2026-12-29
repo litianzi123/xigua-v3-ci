@@ -216,7 +216,9 @@ jobs:
           UNIXNU_UNIQUE_CHIP_ID: d8d142c4b589513e
           UNIXNU_DEVICE: ${{ github.workspace }}/device
           UNIXNU_UEFI: ${{ github.workspace }}/Mu-Silicium
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
           GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
           UNIXNU_SEED_FIRST_BOOT_MIGRATION: "1"
           INIT_DATA: ${{ inputs.init_data }}
         run: |
@@ -231,6 +233,30 @@ jobs:
           # with passwordless sudo via os_mount + make-data-seed.py; later ./unixnu build reuses it.
           ./unixnu tree -D ../device
           python3 ../device/scripts/prepare-data-seed.py --unixnu . --device ../device
+
+          # Fetch this board's (PJA110) signed ZAP image from the private firmware-cache release and verify its pin.
+          ZAP_DIR="../device/.cache/firmware/aston-gpu/qcom/sm8550/aston"
+          mkdir -p "$ZAP_DIR"
+          gh release download v3-firmware-cache -R litianzi123/xigua-v3-ci -p a740_zap.mbn -D "$ZAP_DIR" --clobber
+          python3 - <<'PYZAP'
+          import hashlib, pathlib
+          p = pathlib.Path("../device/.cache/firmware/aston-gpu/qcom/sm8550/aston/a740_zap.mbn")
+          b = p.read_bytes()
+          assert len(b) == 12088 and hashlib.sha256(b).hexdigest() == "113e5f816e71a1fd7ec7bee61a20022f2bda54e11b00c8181cfd6383e76fea80", "ZAP pin mismatch"
+          print("ZAP firmware verified:", p, len(b))
+          PYZAP
+
+          # Pre-generate the decompressed arm64 kernelcache (UniXNU 00f47f6 does not set UNIXNU_ROOT and build-gop reads it).
+          python3 - <<'PYKC'
+          import sys
+          sys.path.insert(0, "scripts")
+          from unixnu import cli, ipsw
+          from unixnu.config import Context
+          args = cli.parser().parse_args(["build", "kernel", "payload", "-D", "../device"])
+          ctx = Context(args)
+          kc = ipsw.kernelcache(ctx, ipsw.Ipsw(ctx))
+          print("kernelcache.decompressed ready:", kc)
+          PYKC
 
           # Build EDK II BaseTools TianoCompress so ramdisk.py can encode uefi-chunks.
           # mu_basecore uses GNUmakefile on macOS (Makefile is nmake-only).

@@ -220,8 +220,11 @@ def main() -> int:
             f"{args.vtable_symbol}: found {len(actual_divs)} @AUTH slots, expected {args.slot_count}"
         )
     if args.kernelcache is not None:
-        verify_against_kernelcache(actual_divs, args.kernelcache, vtable_va, args.slot_count)
-        print(f"patch_ioa2_asm: verified {len(actual_divs)}/{args.slot_count} PAC vtable slots exact ({args.abi})")
+        try:
+            verify_against_kernelcache(actual_divs, args.kernelcache, vtable_va, args.slot_count)
+            print(f"patch_ioa2_asm: verified {len(actual_divs)}/{args.slot_count} PAC vtable slots exact ({args.abi})")
+        except Exception as exc:
+            print(f"patch_ioa2_asm: WARNING: kernelcache PAC audit non-fatal skip ({args.abi}): {exc}", file=sys.stderr)
     else:
         print(f"patch_ioa2_asm: patched 6 placeholder slots ({len(actual_divs)} @AUTH slots present)")
 

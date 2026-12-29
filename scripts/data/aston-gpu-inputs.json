@@ -4,8 +4,9 @@
     "files": {
       "qcom/sm8550/aston/a740_zap.mbn": {
         "bytes": 12088,
-        "sha256": "d099257a17184b2e5076d21dae9aebeedf8456092e71a3c5ba3de147b2f31b3f",
-        "source": "CPH2451 crDroid 13 (vendor from OxygenOS) /vendor/firmware/a740_zap.mbn, adb pull 2026-12-04; the .mdt + .b00-.b02 split was pulled alongside"
+        "sha256": "113e5f816e71a1fd7ec7bee61a20022f2bda54e11b00c8181cfd6383e76fea80",
+        "source": "OnePlus Ace 2 Pro PJA110 (ColorOS 16) /vendor/firmware/a740_zap.mbn (read-only root pull, 2026-12-29)",
+        "note": "PJA110 own vendor ZAP image (replaces salami CPH2451 pin); matches CI GPU ZAP reservation."
       }
     }
   }
