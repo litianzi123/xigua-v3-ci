@@ -124,6 +124,41 @@ jobs:
           /usr/local/bin/ipsw version || true
           llvm-config-18 --version
 
+      - name: Restore apfs-fuse cache
+        id: apfs-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /opt/apfs-fuse-bin/apfs-fuse
+          key: apfs-fuse-linux-1
+
+      - name: Build apfs-fuse from source (cache miss only)
+        if: steps.apfs-cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          sudo apt-get install -y libfuse3-dev libbz2-dev libattr1-dev libicu-dev libssl-dev
+          rm -rf "$RUNNER_TEMP/apfs-fuse"
+          git clone --depth 1 https://github.com/sgan81/apfs-fuse.git "$RUNNER_TEMP/apfs-fuse"
+          cd "$RUNNER_TEMP/apfs-fuse"
+          git submodule update --init --recursive --depth 1
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+          sudo mkdir -p /opt/apfs-fuse-bin
+          sudo install -m755 build/apfs-fuse /opt/apfs-fuse-bin/apfs-fuse
+
+      - name: Save apfs-fuse cache
+        if: steps.apfs-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /opt/apfs-fuse-bin/apfs-fuse
+          key: apfs-fuse-linux-1
+
+      - name: Install apfs-fuse
+        run: |
+          set -e
+          sudo install -m755 /opt/apfs-fuse-bin/apfs-fuse /usr/local/bin/apfs-fuse
+          apfs-fuse --help 2>&1 | head -5 || true
+          ls -l /dev/fuse || true
+
       - name: Prepare toolchain directories
         run: |
           sudo mkdir -p /opt/unixnu-linux /opt/ios-stub-sdk /opt/ios-user-shims /opt/llvm-shim
