@@ -113,7 +113,9 @@ def build_codedirectory(slice_prefix, identifier, ent_xml, flags, page_size, pla
     cd[39] = page_bits
     cd[ident_offset:ident_offset + len(ident_bytes)] = ident_bytes
     if ent_xml:
-        digest = hashlib.sha256(ent_xml).digest()
+        # Apple/ldid hash the whole entitlements blob (magic + length + payload) into slot -5.
+        ent_blob = struct.pack('>II', CSMAGIC_ENTITLEMENTS, 8 + len(ent_xml)) + ent_xml
+        digest = hashlib.sha256(ent_blob).digest()
         ent_hash_pos = hash_offset - 5 * hash_size
         cd[ent_hash_pos:ent_hash_pos + hash_size] = digest
     for i in range(n_code):
@@ -558,10 +560,15 @@ def _verify_against_bytes(buf, slots):
             raise ValueError('hash slot beyond CodeDirectory length')
         if cd[pos:pos + hash_size] != digest:
             raise ValueError(f'page {i} hash mismatch')
-    ent_xml = cd_entitlements_xml(slots)
-    if ent_xml is not None and n_special >= 5:
+    ent_raw = slots.get(CSSLOT_ENTITLEMENTS)
+    if ent_raw and n_special >= 5:
         pos = hash_offset - 5 * hash_size
-        if cd[pos:pos + hash_size] != hashlib.sha256(ent_xml).digest():
+        want = cd[pos:pos + hash_size]
+        cands = {hashlib.sha256(ent_raw).digest()}
+        if len(ent_raw) >= 8:
+            # tolerate older signer that hashed only the XML payload
+            cands.add(hashlib.sha256(ent_raw[8:]).digest())
+        if want not in cands:
             raise ValueError('entitlements hash mismatch')
 
 
