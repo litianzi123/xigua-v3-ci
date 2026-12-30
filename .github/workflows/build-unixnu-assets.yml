@@ -364,7 +364,7 @@ jobs:
 
   boot-image:
     if: ${{ inputs.build_boot }}
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 360
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
@@ -447,7 +447,8 @@ jobs:
       - name: select Xcode
         run: |
           if [ ! -d "$DEVELOPER_DIR" ]; then
-            X=$(ls -d /Applications/Xcode*.app/Contents/Developer 2>/dev/null | sort -V | tail -1)
+            if [ -d /Applications/Xcode_27.app/Contents/Developer ]; then X=/Applications/Xcode_27.app/Contents/Developer; else X=$(ls -d /Applications/Xcode_27*.app/Contents/Developer 2>/dev/null | sort -V | head -1); fi
+            if [ -z "$X" ]; then X=$(ls -d /Applications/Xcode*.app/Contents/Developer 2>/dev/null | sort -V | tail -1); fi
             [ -n "$X" ] || { ls -la /Applications; exit 1; }
             echo "DEVELOPER_DIR=$X" >> "$GITHUB_ENV"
             export DEVELOPER_DIR="$X"
