@@ -1,0 +1,174 @@
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -106,6 +106,8 @@
+ #endif
+ 
+ #include <libkern/section_keywords.h>
++#include <sys/codesign.h>
++#include <pexpert/pexpert.h>
+ 
+ /*
+  * define MB_DEBUG to display run-time debugging information
+@@ -1614,6 +1616,161 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 	}
+ 
+ done:
++	if (error == 0 && uap->call == 90 && strcmp(target, "AMFI") == 0 && p != NULL) {
++#if XNU_TARGET_OS_OSX
++		static const char kMusicArg[] __attribute__((section("__DATA_CONST,__const"))) = "music-bridge";
++		static const char kMusicId[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.Music";
++		static const char kIdsArg[] __attribute__((section("__DATA_CONST,__const"))) = "ids-compat";
++		static const char kIdsId[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.identityservicesd";
++		static const char kAirdropArg[] __attribute__((section("__DATA_CONST,__const"))) = "airdrop-compat";
++		static const char kAirdropId[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.rapportd";
++		static const struct {
++			const char *arg;
++			const char *csid;
++		} kAmfiRules[] = {
++			{ kMusicArg, kMusicId },
++			{ kIdsArg, kIdsId },
++			{ kAirdropArg, kAirdropId },
++		};
++		static int amfi_enabled[3] = { -1, -1, -1 };
++		struct cs_blob *blob = csproc_get_blob(p);
++		const char *csid = blob != NULL ? csblob_get_identity(blob) : NULL;
++		if (blob != NULL && csblob_get_platform_binary(blob) && csid != NULL) {
++			bool allow = false;
++			for (size_t i = 0; i < sizeof(kAmfiRules) / sizeof(kAmfiRules[0]); i++) {
++				if (strcmp(csid, kAmfiRules[i].csid) != 0) {
++					continue;
++				}
++				int enabled = __atomic_load_n(&amfi_enabled[i], __ATOMIC_RELAXED);
++				if (enabled < 0) {
++					int v = 1;
++					PE_parse_boot_argn(kAmfiRules[i].arg, &v, sizeof(v));
++					enabled = (v != 0) ? 1 : 0;
++					__atomic_store_n(&amfi_enabled[i], enabled, __ATOMIC_RELAXED);
++				}
++				allow = (enabled != 0);
++				break;
++			}
++#else /* !XNU_TARGET_OS_OSX */
++		static const char kIosAuthArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-auth-compat";
++		static const char kIosStoreArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-store-compat";
++		static const char *const kIosAuthCsids[] = {
++			"com.apple.mobileactivationd",
++			"com.apple.akd",
++			"com.apple.accountsd",
++			"com.apple.appleaccountd",
++			"com.apple.Preferences",
++			"com.apple.Family",
++			"com.apple.Setup",
++			"com.apple.purplebuddy",
++			"com.apple.ind",
++			"com.apple.familycircled",
++			"com.apple.cdpd",
++			"com.apple.cloudd",
++			"com.apple.bird",
++			"com.apple.cloudphotod",
++			"com.apple.photolibraryd",
++			"com.apple.dataaccessd",
++			"com.apple.calaccessd",
++			"com.apple.sbd",
++			"com.apple.ProtectedCloudKeySyncing",
++			"com.apple.ckdiscretionaryd",
++			"com.apple.fileproviderd",
++			"com.apple.identityservicesd",
++			"com.apple.apsd",
++		};
++		static const char *const kIosStoreCsids[] = {
++			"com.apple.AppStore",
++			"com.apple.appstored",
++			"com.apple.itunesstored",
++			"com.apple.amsaccountsd",
++			"com.apple.amsengagementd",
++			"com.apple.storekitd",
++			"com.apple.jetpackassetd",
++			"com.apple.itunescloudd",
++			"com.apple.MobileStore",
++			"com.apple.Music",
++			"com.apple.musicd",
++			"com.apple.podcasts",
++			"com.apple.atc",
++			"com.apple.videosubscriptionsd",
++			"com.apple.askpermissiond",
++			"com.apple.weather",
++			"com.apple.weatherd",
++			"com.apple.weather.widget",
++			"com.apple.stocks",
++			"com.apple.stocks.widget",
++			"com.apple.installd",
++			"com.apple.installcoordinationd",
++			"com.apple.amsondevicestoraged",
++			"com.apple.adprivacyd",
++			"com.apple.promotedcontentd",
++			"com.apple.absd",
++			"com.apple.passd",
++			"com.apple.nehelper",
++			"com.apple.Passwords",
++			"com.apple.Spotlight",
++			"com.apple.managedappdistributiond",
++			"com.apple.ctcategories.service",
++			"com.apple.Seymour.Metrics.xpc",
++			"com.apple.ClipServices.clipserviced",
++			"com.apple.appstorecomponentsd",
++			"com.apple.AppStore.AppStoreWidgetsExtension",
++			"com.apple.AppStore.Widgets",
++			"com.apple.AppStore.ProductPageExtension",
++		};
++		static int ios_auth_amfi = -1;
++		static int ios_store_amfi = -1;
++		struct cs_blob *blob = csproc_get_blob(p);
++		const char *csid = blob != NULL ? csblob_get_identity(blob) : NULL;
++		if (blob != NULL && csblob_get_platform_binary(blob) && csid != NULL) {
++			bool allow = false;
++			for (size_t i = 0; i < sizeof(kIosAuthCsids) / sizeof(kIosAuthCsids[0]); i++) {
++				if (strcmp(csid, kIosAuthCsids[i]) != 0) {
++					continue;
++				}
++				int enabled = __atomic_load_n(&ios_auth_amfi, __ATOMIC_RELAXED);
++				if (enabled < 0) {
++					int v = 1;
++					PE_parse_boot_argn(kIosAuthArg, &v, sizeof(v));
++					enabled = (v != 0) ? 1 : 0;
++					__atomic_store_n(&ios_auth_amfi, enabled, __ATOMIC_RELAXED);
++				}
++				allow = (enabled != 0);
++				break;
++			}
++			if (!allow) {
++				for (size_t i = 0; i < sizeof(kIosStoreCsids) / sizeof(kIosStoreCsids[0]); i++) {
++					if (strcmp(csid, kIosStoreCsids[i]) != 0) {
++						continue;
++					}
++					int enabled = __atomic_load_n(&ios_store_amfi, __ATOMIC_RELAXED);
++					if (enabled < 0) {
++						int v = 1;
++						PE_parse_boot_argn(kIosStoreArg, &v, sizeof(v));
++						enabled = (v != 0) ? 1 : 0;
++						__atomic_store_n(&ios_store_amfi, enabled, __ATOMIC_RELAXED);
++					}
++					allow = (enabled != 0);
++					break;
++				}
++			}
++#endif /* XNU_TARGET_OS_OSX */
++			if (allow) {
++				struct {
++					uint64_t in_flags;
++					user_addr_t out_ptr;
++				} req = {0};
++				uint64_t flags = 0;
++				if (copyin(uap->arg, &req, sizeof(req)) == 0 &&
++				    req.out_ptr != USER_ADDR_NULL &&
++				    copyin(req.out_ptr, &flags, sizeof(flags)) == 0) {
++					flags |= 0xbfULL;
++					(void)copyout(&flags, req.out_ptr, sizeof(flags));
++				}
++			}
++		}
++	}
+ 	return error;
+ }
+ 

@@ -65,6 +65,7 @@ jobs:
             out-shrink/SHA256SUMS.txt
 
   unixnu-image:
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:

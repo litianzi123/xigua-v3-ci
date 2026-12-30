@@ -34,3 +34,6 @@ salami-speed-and-bt-audio.patch
 salami-safe-args.patch
 salami-union-mount-list.patch
 salami-render-server-va.patch
+xigua-apple-auth-inject.patch
+xigua-apple-auth-amfi.patch
+xigua-apple-auth-mount.patch
