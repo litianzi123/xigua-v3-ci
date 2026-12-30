@@ -385,7 +385,7 @@ jobs:
               if p.is_file() and not p.is_symlink():
                   t = p.read_text()
                   if 'ptrauth4-compat.h' not in t and 'exec "${real}"' in t:
-                      t = t.replace('exec "${real}"', 'exec "${real}" -include /opt/unixnu-linux/ptrauth4-compat.h', 1)
+                      t = t.replace('exec "${real}"', 'exec "${real}" -D__ARM_ARCH_8_2__=1 -include /opt/unixnu-linux/ptrauth4-compat.h', 1)
                       p.write_text(t)
                       print('patched wrapper', p)
           PYPTR
