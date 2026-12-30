@@ -141,7 +141,7 @@ def main():
     wf_src = DEVICE / 'package/WifiFirmware.c'
     if not defined_wifi_fw and wf_src.is_file():
         o_fw = bb_out / 'WifiFirmware.o'
-        compile_from_record(c_rec, wf_src, o_fw, extra=bb_inc + ['-DKERNEL=1'], is_cpp=False)
+        compile_from_record(json.loads((OBJ / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(',')), wf_src, o_fw, extra=bb_inc + ['-DKERNEL=1', '-mgeneral-regs-only'], is_cpp=False)
         objs.append(o_fw)
 
     run('xcrun', 'ar', 'rcs', archive, *objs)

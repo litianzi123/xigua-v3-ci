@@ -131,7 +131,7 @@ kernel_args = [
   "log-power=1", "sheng-usb=1", "sheng-cpufreq=4",
   "no-lc=1", "vsync=60", "vsync-fixed=1",
   "sheng-disable-watchdogd=1", "sheng-lite=1",
-  "-apfs_shared_datavolume", "sheng-touch=4",
+  "-apfs_shared_datavolume", "sheng-touch=4", "sheng-touch-hid=1",
 ]
 text_fixups = [
   "VirtualAudio,1460b4,73170036,1f2003d5",
