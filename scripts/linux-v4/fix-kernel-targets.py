@@ -19,6 +19,7 @@ from pathlib import Path
 
 KT_MODULE = r'''"""Auto-generated kernel target normalizer. Pure stdlib, idempotent."""
 import os
+import re
 
 TRIPLE = os.environ.get('KT_KERNEL_TRIPLE') or (
     '%s-apple-ios%s' % (
