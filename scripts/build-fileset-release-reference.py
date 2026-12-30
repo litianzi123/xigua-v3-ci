@@ -123,19 +123,25 @@ def main():
                                         *map(str,archives),*(f'-Wl,-force_load,{p}' for p in forced)]),
         'XNU_EXTERNAL_KERNEL_ARCHIVES='+' '.join(map(str,archives+forced)),
         f'OBJROOT={output}/{mode}-obj',f'SYMROOT={output}/{mode}-sym',f'DSTROOT={output}/{mode}-dst']
+    # LINUX-HOST-ARGS (xigua-v4): provide what build-xnu-4k-baseline.sh exports on Linux.
     if os.uname().sysname == 'Linux':
-        # XNU's Makefile/MakeInc.top ask the host for CPU and memory counts through macOS
-        # /usr/sbin/sysctl; pass the same host values the shared Linux kernel build passes
-        # (scripts/build-xnu-4k-baseline.sh), plus the host toolchain overrides it sets.
-        cpus = str(os.cpu_count() or 4)
-        args += ['MEMORY_SIZE=%d' % (os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')),
+        clt = Path(os.environ.get('CLT_PREFIX', '/opt/unixnu-linux/CommandLineTools/usr'))
+        cpus = os.cpu_count() or 1
+        memory_size = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+        args += ['PLATFORM=iPhoneOS', f'HOST_CC={clt / "bin/xnu-host-cc"}', f'MIGCOM={clt / "libexec/migcom"}',
+                 'TIGHTBEAMC=tightbeamc-not-supported', 'BUILD_DSYM=0', f'MEMORY_SIZE={memory_size}',
                  f'SYSCTL_HW_PHYSICALCPU={cpus}', f'SYSCTL_HW_LOGICALCPU={cpus}',
-                 'TIGHTBEAMC=tightbeamc-not-supported', 'BUILD_DSYM=0',
                  f'LD_KERNEL_LIBS={sdk}/usr/local/lib/kernel/libcc_kext.a']
     (output/f'{mode}-command.json').write_text(json.dumps(args,indent=2)+'\n')
     with (output/f'{mode}-build.log').open('w') as log:
         result = subprocess.run(args,cwd=root,env=env,stdout=log,stderr=subprocess.STDOUT)
     print('RELEASE reference exit',result.returncode,'log',output/f'{mode}-build.log',flush=True)
+    # LINUX-HOST-ARGS (xigua-v4): surface a failing make instead of hiding it behind a missing filelist.
+    filelist = output / f'{mode}-obj/RELEASE_ARM64_BCM2837' / ('nonltolink.filelist' if options.lto else 'link.filelist')
+    if result.returncode and not filelist.is_file():
+        print('RELEASE reference make failed without a filelist; tail of log:', flush=True)
+        print('\n'.join((output / f'{mode}-build.log').read_text(errors='replace').splitlines()[-80:]), flush=True)
+        raise SystemExit(result.returncode)
     # The bring-up patch calls native hooks from the kernel core behind weak_import declarations; on arm64e
     # the authenticated pointer of an undefined weak symbol fails the link. The private copy stubs them: this
     # comparison kernel never runs, the prelink step reads its layout.
