@@ -73,21 +73,50 @@ def parse_tbd(path):
     docs = [d for d in yaml.safe_load_all(cleaned) if isinstance(d, dict)]
     install_name = None
     symbols = set()
+    reexports = set()
+    _objc_prefix = {
+        'objc-classes': '_OBJC_CLASS_$_',
+        'objc-eh-types': '_OBJC_EHTYPE_$_',
+        'objc-ivars': '_OBJC_IVAR_$_',
+    }
+
+    def collect_libs(node):
+        if isinstance(node, str):
+            reexports.add(node)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                kl = str(k).lower().replace('_', '-')
+                if kl in ('libraries', 'reexports', 're-exports') and isinstance(v, list):
+                    for s in v:
+                        if isinstance(s, str) and s:
+                            reexports.add(s)
+                else:
+                    collect_libs(v)
+        elif isinstance(node, list):
+            for item in node:
+                collect_libs(item)
 
     def collect(node):
         nonlocal install_name
         if isinstance(node, dict):
             for k, v in node.items():
-                kl = str(k).lower()
-                if kl in ('install-name', 'install_name') and isinstance(v, str) and not install_name:
+                kl = str(k).lower().replace('_', '-')
+                if kl == 'install-name' and isinstance(v, str) and not install_name:
                     install_name = v
-                elif kl in ('symbols', 'weak-symbols', 'weak_symbols') and isinstance(v, list):
+                elif kl == 'reexported-libraries':
+                    collect_libs(v)
+                elif kl in ('symbols', 'weak-symbols', 'thread-local-symbols') and isinstance(v, list):
                     for s in v:
                         if isinstance(s, str) and s and not s.startswith('.'):
                             symbols.add(s)
                         elif isinstance(s, dict) and 'name' in s:
                             symbols.add(str(s['name']))
-                else:
+                elif kl in _objc_prefix and isinstance(v, list):
+                    pref = _objc_prefix[kl]
+                    for s in v:
+                        if isinstance(s, str) and s:
+                            symbols.add(pref + s)
+                elif isinstance(v, (dict, list)):
                     collect(v)
         elif isinstance(node, list):
             for item in node:
@@ -104,8 +133,8 @@ def parse_tbd(path):
                             if isinstance(s, str) and s:
                                 symbols.add(s)
     if not install_name:
-        return None, sorted(symbols)
-    return install_name, sorted(symbols)
+        return None, sorted(symbols), sorted(reexports)
+    return install_name, sorted(symbols), sorted(reexports)
 
 
 def patch_macho_arm64e(path):
@@ -190,9 +219,71 @@ def main():
                 out_dylib = tbd.parent / (tbd.name[:-4])
             jobs.append((tbd, rel, out_dylib))
 
+        workers = min(8, (os.cpu_count() or 4))
+
+        # Phase 1: parse every tbd (and collect objc-classes / ivars / reexported-libraries).
+        parsed = {}
+        rel_by_key = {}
+        name_map = {}
+        for tbd in tbd_files:
+            rel = tbd.relative_to(dst).as_posix()
+            noext = rel[:-4] if rel.endswith('.tbd') else rel
+            rel_by_key.setdefault(noext, tbd)
+            name_map.setdefault(noext.rsplit('/', 1)[-1], tbd)
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(parse_tbd, tbd): tbd for tbd, _, _ in jobs}
+            for fut in futs:
+                tbd = futs[fut]
+                parsed[tbd] = fut.result()
+
+        def resolve_lib(lib):
+            k = lib.lstrip('/')
+            base = k.rsplit('/', 1)[-1]
+            if base.endswith('.dylib'):
+                base = base[:-6]
+            cands = [k]
+            if k.endswith('.dylib'):
+                cands.append(k[:-6])
+            if base:
+                cands.append(base)
+            for c in cands:
+                if c in rel_by_key:
+                    return rel_by_key[c]
+            for c in cands:
+                stem = c.rsplit('/', 1)[-1]
+                if '.' in stem:
+                    pre = stem.rsplit('.', 1)[0]
+                    if pre in name_map:
+                        return name_map[pre]
+                if c in name_map:
+                    return name_map[c]
+            return None
+
+        extra_cache = {}
+        missing_reexports = set()
+
+        def gathered(tbd, stack=()):
+            if tbd in extra_cache:
+                return extra_cache[tbd]
+            _inst, syms, reex = parsed.get(tbd, (None, [], []))
+            out = set(syms)
+            for lib in reex:
+                dep = resolve_lib(lib)
+                if dep is None:
+                    missing_reexports.add(lib)
+                elif dep != tbd and dep not in stack:
+                    out |= gathered(dep, stack + (tbd,))
+            extra_cache[tbd] = out
+            return out
+
+        with_reexport = sum(1 for t, v in parsed.items() if v[2])
+        print(f'Parsed {len(parsed)} tbds; {with_reexport} declare reexported-libraries', flush=True)
+
         def convert_one(job):
             tbd, rel, out_dylib = job
-            install_name, symbols = parse_tbd(tbd)
+            install_name, symbols, reex = parsed[tbd]
+            if reex:
+                symbols = sorted(gathered(tbd))
             if not install_name:
                 install_name = '/usr/lib/' + out_dylib.name
             if not out_dylib.exists():
@@ -200,7 +291,6 @@ def main():
             return rel
 
         converted = 0
-        workers = min(8, (os.cpu_count() or 4))
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futs = [ex.submit(convert_one, j) for j in jobs]
             for fut in futs:
@@ -208,6 +298,9 @@ def main():
                 converted += 1
                 if converted % 250 == 0:
                     print(f'  converted {converted}/{len(jobs)}', flush=True)
+        if missing_reexports:
+            print(f'WARNING unresolved reexported-libraries ({len(missing_reexports)}): '
+                  + ', '.join(sorted(missing_reexports)[:10]), flush=True)
         # Move .tbd files out of SDK after all conversions finished
         for tbd, rel, _ in jobs:
             bpath = backup / rel
