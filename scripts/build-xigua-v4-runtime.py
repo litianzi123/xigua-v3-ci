@@ -74,7 +74,7 @@ def os_mount(image, work):
             yield mounts[0]
             return
     mount = work / 'os-mount'
-    mount.mkdir()
+    mount.mkdir(parents=True, exist_ok=True)
     attached = plistlib.loads(subprocess.check_output(['hdiutil', 'attach', '-readonly', '-nobrowse',
                                                        '-mountpoint', str(mount), '-plist', str(image)]))
     device = attached['system-entities'][0]['dev-entry']
@@ -381,7 +381,7 @@ def main():
         # 4. Cellular agent
         cell = build_cellular_agent(device, work, pagesize, request)
         merged_auth_bin = work / 'merged-auth-bin'
-        merged_auth_bin.mkdir()
+        merged_auth_bin.mkdir(parents=True, exist_ok=True)
         shutil.copy2(auth_bin_dir / 'unixnu-anisetted', merged_auth_bin / 'unixnu-anisetted')
         shutil.copy2(Path(cell['bin_dir']) / 'fuxi-cellular', merged_auth_bin / 'fuxi-cellular')
         addon = overlay('auth-bin', ['auth-bin', merged_auth_bin])
