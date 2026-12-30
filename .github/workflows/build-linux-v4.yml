@@ -366,6 +366,30 @@ jobs:
           export PATH="/opt/ios-user-shims:/opt/llvm-shim:/usr/local/bin:$PATH"
           export XIGUA_OS_SUBSET="$GITHUB_WORKSPACE/.cache/os-subset-24A446"
 
+          # Compat for iOS 27 xnu's 4-arg __ptrauth(..., "authenticates-null-values") on upstream LLVM:
+          # self-referential macro drops only the 4th arg, preserving the first 3 (ABI-identical).
+          sudo python3 - <<'PYPTR'
+          from pathlib import Path
+          hdr = Path('/opt/unixnu-linux/ptrauth4-compat.h')
+          hdr.write_text('''
+          #ifndef UNIXNU_PTRAUTH4_COMPAT_H
+          #define UNIXNU_PTRAUTH4_COMPAT_H
+          #if defined(__clang__) && !defined(__apple_build_version__)
+          #define __ptrauth(key, addrdiv, disc, ...) __ptrauth(key, addrdiv, disc)
+          #endif
+          #endif
+          '''.lstrip())
+          clt_bin = Path('/opt/unixnu-linux/CommandLineTools/usr/bin')
+          for name in ('clang', 'clang++'):
+              p = clt_bin / name
+              if p.is_file() and not p.is_symlink():
+                  t = p.read_text()
+                  if 'ptrauth4-compat.h' not in t and 'exec "${real}"' in t:
+                      t = t.replace('exec "${real}"', 'exec "${real}" -include /opt/unixnu-linux/ptrauth4-compat.h', 1)
+                      p.write_text(t)
+                      print('patched wrapper', p)
+          PYPTR
+
           # Put Linux runtime script in place BEFORE tree assemble and prepare-data-seed
           cp ../device/scripts/build-xigua-v4-runtime-linux.py ../device/scripts/build-xigua-v4-runtime.py
           cp ../device/scripts/build-xigua-v4-runtime-linux.py scripts/build-xigua-v4-runtime.py
