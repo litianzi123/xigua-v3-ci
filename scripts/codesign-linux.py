@@ -488,6 +488,11 @@ def main():
         Path(opts['detached']).write_bytes(superblob)
         return 0
 
+    if data[:4] not in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'):
+        # Host-built ELF tools (e.g. XNU SETUP/config on Linux) cannot and need not be Mach-O signed.
+        sys.stderr.write(f'codesign-linux: skipping non-Mach-O host binary {target}\n')
+        return 0
+
     kind, magic, archs = iter_slices(data)
     if kind == 'thin':
         signed, _ = sign_slice(data, opts)
