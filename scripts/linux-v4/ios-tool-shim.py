@@ -91,6 +91,22 @@ def resolve_tool(name, user_mode):
     return shutil.which(name) or name
 
 
+def patch_macho_arm64e(path):
+    """ld64.lld stamps -arch arm64e output with CPU_SUBTYPE_ARM64_ALL; ld64 rejects
+    linking arm64e targets against arm64 dylibs, so rewrite the header subtype."""
+    p = Path(path)
+    data = bytearray(p.read_bytes())
+    if len(data) < 32 or data[:4] != b'\xcf\xfa\xed\xfe':
+        return False
+    if int.from_bytes(data[4:8], 'little') != 0x0100000c:
+        return False
+    subtype = 0x80000002
+    if int.from_bytes(data[8:12], 'little') != subtype:
+        data[8:12] = subtype.to_bytes(4, 'little')
+        p.write_bytes(data)
+    return True
+
+
 def collect_symbols_from_tbd(tbd_path):
     import yaml
     raw = Path(tbd_path).read_text(encoding='utf-8', errors='replace')
@@ -182,6 +198,7 @@ def tbd_to_dylib(tbd_arg):
         if LD64_LLD:
             try:
                 subprocess.run([LD64_LLD] + link_args, check=True)
+                patch_macho_arm64e(out_dylib)
                 linked = True
             except subprocess.CalledProcessError:
                 if out_dylib.exists():
