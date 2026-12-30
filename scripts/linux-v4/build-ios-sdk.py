@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Convert a Theos iPhoneOS .sdk (with .tbd text stubs) into a Mach-O stub dylib SDK
+that cctools-port ld64 (no libtapi) can link directly on Linux.
+
+Also:
+  * installs libclang_rt.ios.a / iossim.a (minimal builtins) into clang resource dirs
+  * guarantees usr/lib/crt1.o and usr/lib/Scrt1.o exist
+  * moves .tbd files out of the SDK so ld64 never tries to parse YAML
+"""
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+import yaml
+
+CLT = Path('/opt/unixnu-linux/CommandLineTools/usr')
+REAL_CLANG = '/opt/unixnu-linux/llvm/bin/clang'
+LD = str(CLT / 'bin/ld')
+
+
+def run(cmd, **kw):
+    print('+', ' '.join(str(c) for c in cmd), flush=True)
+    subprocess.run([str(c) for c in cmd], check=True, **kw)
+
+
+def parse_tbd(path):
+    raw = path.read_text(encoding='utf-8', errors='replace')
+    # Strip YAML tags like !tapi-tbd, !tapi-tbd-v4 so PyYAML safe_load works.
+    cleaned = re.sub(r'!tapi[-A-Za-z0-9_]*', '', raw)
+    docs = [d for d in yaml.safe_load_all(cleaned) if isinstance(d, dict)]
+    install_name = None
+    symbols = set()
+
+    def collect(node):
+        nonlocal install_name
+        if isinstance(node, dict):
+            for k, v in node.items():
+                kl = str(k).lower()
+                if kl in ('install-name', 'install_name') and isinstance(v, str) and not install_name:
+                    install_name = v
+                elif kl in ('symbols', 'weak-symbols', 'weak_symbols') and isinstance(v, list):
+                    for s in v:
+                        if isinstance(s, str) and s and not s.startswith('.'):
+                            symbols.add(s)
+                        elif isinstance(s, dict) and 'name' in s:
+                            symbols.add(str(s['name']))
+                else:
+                    collect(v)
+        elif isinstance(node, list):
+            for item in node:
+                collect(item)
+
+    for doc in docs:
+        collect(doc)
+        for t in doc.get('targets', []) if isinstance(doc.get('targets'), list) else []:
+            if isinstance(t, dict):
+                for key in ('symbols', 'weak-symbols'):
+                    vals = t.get(key)
+                    if isinstance(vals, list):
+                        for s in vals:
+                            if isinstance(s, str) and s:
+                                symbols.add(s)
+    if not install_name:
+        return None, sorted(symbols)
+    return install_name, sorted(symbols)
+
+
+def compile_stub_dylib(install_name, symbols, out_dylib, work):
+    out_dylib.parent.mkdir(parents=True, exist_ok=True)
+    h = hashlib.sha256((install_name + '\n' + '\n'.join(symbols)).encode()).hexdigest()[:20]
+    asm_path = work / f'{h}.s'
+    obj_path = work / f'{h}.o'
+    lines = ['.text', '.p2align 3']
+    if symbols:
+        for sym in symbols:
+            s = sym if sym.startswith('_') or sym.startswith('$') else '_' + sym
+            lines.append(f'.globl {s}')
+            lines.append(f'{s}:')
+            lines.append('    .quad 0')
+    else:
+        lines.append('Lstub_zero:')
+        lines.append('    .quad 0')
+    asm_path.write_text('\n'.join(lines) + '\n')
+    run([REAL_CLANG, '-target', 'arm64e-apple-ios16.0', '-c', str(asm_path), '-o', str(obj_path)])
+    run([LD, '-dylib', '-arch', 'arm64e', '-platform_version', 'ios', '16.0', '16.0',
+         '-install_name', install_name, '-o', str(out_dylib), str(obj_path)])
+
+
+def main():
+    src = Path(sys.argv[1]).resolve()
+    dst = Path(sys.argv[2]).resolve()
+    work = Path(os.environ.get('RUNNER_TEMP', '/tmp')) / 'sdk-stub-work'
+    work.mkdir(parents=True, exist_ok=True)
+    backup = dst.parent / 'tbd-backup'
+    if dst.exists() and (dst / 'usr/lib/libSystem.dylib').is_file():
+        print(f'SDK already converted: {dst}')
+    else:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True)
+        tbd_files = sorted(dst.rglob('*.tbd'))
+        print(f'Found {len(tbd_files)} .tbd files to convert', flush=True)
+        converted = 0
+        for tbd in tbd_files:
+            rel = tbd.relative_to(dst)
+            install_name, symbols = parse_tbd(tbd)
+            if rel.parts and rel.parts[0] == 'System':
+                rel_fw = rel
+            else:
+                rel_fw = rel
+            parts = rel_fw.parts
+            fw_idx = next((i for i, p in enumerate(parts) if p.endswith('.framework')), None)
+            if fw_idx is not None and tbd.name == parts[fw_idx][:-len('.framework')] + '.tbd':
+                out_dylib = dst.joinpath(*parts[:fw_idx + 1]) / parts[fw_idx][:-len('.framework')]
+            elif tbd.suffix == '.tbd':
+                out_dylib = tbd.with_suffix('.dylib')
+            else:
+                out_dylib = tbd.parent / (tbd.name[:-4])
+            if not install_name:
+                install_name = '/usr/lib/' + out_dylib.name
+            if not out_dylib.exists():
+                compile_stub_dylib(install_name, symbols, out_dylib, work)
+            converted += 1
+            # Move .tbd out of SDK
+            bpath = backup / rel
+            bpath.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(tbd), str(bpath))
+        print(f'Converted {converted} stub dylibs', flush=True)
+
+    # Aliases commonly sought by -l flags
+    usr_lib = dst / 'usr/lib'
+    for target_name, link_name in (
+        ('libSystem.dylib', 'libSystem.B.dylib'),
+        ('libSystem.B.dylib', 'libSystem.dylib'),
+        ('libobjc.A.dylib', 'libobjc.dylib'),
+        ('libobjc.dylib', 'libobjc.A.dylib'),
+        ('libc++.1.dylib', 'libc++.dylib'),
+        ('libc++.dylib', 'libc++.1.dylib'),
+    ):
+        t = usr_lib / target_name
+        l = usr_lib / link_name
+        if t.is_file() and not l.exists():
+            shutil.copy2(t, l)
+
+    # Ensure crt1.o and Scrt1.o exist (minimal arm64 _start calling _main then exit)
+    crt_asm = work / 'crt1.s'
+    crt_asm.write_text(
+        '.text\n.p2align 2\n.globl _start\n_start:\n'
+        '    mov x29, #0\n'
+        '    ldr w0, [sp]\n'
+        '    add x1, sp, #8\n'
+        '    bl _main\n'
+        '    mov x16, #1\n'
+        '    svc #0x80\n'
+    )
+    crt_o = work / 'crt1.o'
+    run([REAL_CLANG, '-target', 'arm64e-apple-ios16.0', '-c', str(crt_asm), '-o', str(crt_o)])
+    usr_lib.mkdir(parents=True, exist_ok=True)
+    for name in ('crt1.o', 'Scrt1.o', 'crt1.1.o', 'Scrt1.1.o'):
+        shutil.copy2(crt_o, usr_lib / name)
+
+    # Compile minimal compiler-rt builtins and place into clang resource dirs
+    bsrc = work / 'builtins.c'
+    bsrc.write_text(
+        'int __is_platform_version_at_least(int p, unsigned long a, unsigned long b, unsigned long c) '
+        '{ (void)p; (void)a; (void)b; (void)c; return 1; }\n'
+    )
+    bo = work / 'builtins.o'
+    run([REAL_CLANG, '-target', 'arm64e-apple-ios16.0', '-c', str(bsrc), '-o', str(bo)])
+    ba = work / 'libbuiltins.a'
+    if ba.exists():
+        ba.unlink()
+    llvm_ar = '/usr/lib/llvm-18/bin/llvm-ar'
+    if not Path(llvm_ar).is_file():
+        llvm_ar = shutil.which('llvm-ar-18') or shutil.which('llvm-ar')
+    run([llvm_ar, 'rcs', str(ba), str(bo)])
+
+    res_dir = subprocess.check_output([REAL_CLANG, '-print-resource-dir'], text=True).strip()
+    res_dirs = {Path(res_dir), Path('/opt/unixnu-linux/llvm/lib/clang') }
+    # Also find versioned resource dirs under /opt/unixnu-linux/llvm/lib/clang/*
+    clang_root = Path('/opt/unixnu-linux/llvm/lib/clang')
+    if clang_root.is_dir():
+        for sub in clang_root.iterdir():
+            if sub.is_dir():
+                res_dirs.add(sub)
+    for rd in res_dirs:
+        for sub in ('lib', 'lib/darwin'):
+            d = rd / sub
+            d.mkdir(parents=True, exist_ok=True)
+            for name in ('libclang_rt.ios.a', 'libclang_rt.iossim.a', 'libclang_rt.osx.a'):
+                shutil.copy2(ba, d / name)
+    print('Installed libclang_rt stubs into clang resource dirs', flush=True)
+
+
+if __name__ == '__main__':
+    main()
