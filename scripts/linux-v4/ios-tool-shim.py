@@ -19,6 +19,29 @@ CLT = Path('/opt/unixnu-linux/CommandLineTools/usr')
 XCT = Path('/opt/unixnu-linux/XcodeDefault.xctoolchain/usr')
 REAL_CLANG = '/opt/unixnu-linux/llvm/bin/clang'
 LD = str(CLT / 'bin/ld')
+
+
+def find_ld64_lld():
+    cands = []
+    try:
+        for p in sorted(Path('/usr/lib').glob('llvm-*/bin/ld64.lld')):
+            cands.append(str(p))
+    except Exception:
+        pass
+    for p in ('/usr/lib/llvm-18/bin/ld64.lld', '/usr/bin/ld64.lld'):
+        if Path(p).is_file():
+            cands.append(p)
+    for n in ('ld64.lld-18', 'ld64.lld'):
+        w = shutil.which(n)
+        if w:
+            cands.append(w)
+    for c in cands:
+        if Path(c).is_file():
+            return c
+    return None
+
+
+LD64_LLD = find_ld64_lld()
 SDK = Path('/opt/ios-stub-sdk')
 STUB_CACHE = Path('/tmp/unixnu-tbd-stubs')
 LLVM_BIN = Path('/usr/lib/llvm-18/bin')
@@ -144,8 +167,18 @@ def tbd_to_dylib(tbd_arg):
             lines += ['Lzero:', '    .quad 0']
         asm_path.write_text('\n'.join(lines) + '\n')
         subprocess.run([REAL_CLANG, '-target', 'arm64e-apple-ios16.0', '-c', str(asm_path), '-o', str(obj_path)], check=True)
-        subprocess.run([LD, '-dylib', '-arch', 'arm64e', '-platform_version', 'ios', '16.0', '16.0',
-                        '-install_name', install_name, '-o', str(out_dylib), str(obj_path)], check=True)
+        link_args = ['-dylib', '-arch', 'arm64e', '-platform_version', 'ios', '16.0', '16.0',
+                     '-install_name', install_name, '-o', str(out_dylib), str(obj_path)]
+        linked = False
+        if LD64_LLD:
+            try:
+                subprocess.run([LD64_LLD] + link_args, check=True)
+                linked = True
+            except subprocess.CalledProcessError:
+                if out_dylib.exists():
+                    out_dylib.unlink()
+        if not linked:
+            subprocess.run([LD] + link_args, check=True)
     return str(out_dylib)
 
 
