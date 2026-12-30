@@ -46,6 +46,20 @@ def find_ld64_lld():
 
 LD64_LLD = find_ld64_lld()
 
+_SYM_RE = re.compile(r'^[A-Za-z_.$][A-Za-z0-9_.$]*$')
+
+
+def asm_symbol(sym):
+    """Return assembler-safe label for a TBD symbol, or None to skip it.
+    Linker directive symbols ($ld$install_name$os5.0$/...) contain paths and
+    must not be emitted as labels."""
+    if sym.startswith('$ld$'):
+        return None
+    s = sym if sym.startswith('_') or sym.startswith('$') else '_' + sym
+    if not _SYM_RE.match(s):
+        return None
+    return s
+
 
 def run(cmd, **kw):
     print('+', ' '.join(str(c) for c in cmd), flush=True)
@@ -94,15 +108,20 @@ def parse_tbd(path):
     return install_name, sorted(symbols)
 
 
-def compile_stub_dylib(install_name, symbols, out_dylib, work):
+def compile_stub_dylib(install_name, symbols, out_dylib, work, seed=''):
     out_dylib.parent.mkdir(parents=True, exist_ok=True)
-    h = hashlib.sha256((install_name + '\n' + '\n'.join(symbols)).encode()).hexdigest()[:20]
+    h = hashlib.sha256((seed + '\n' + install_name + '\n' + '\n'.join(symbols)).encode()).hexdigest()[:20]
     asm_path = work / f'{h}.s'
     obj_path = work / f'{h}.o'
     lines = ['.text', '.p2align 3']
-    if symbols:
-        for sym in symbols:
-            s = sym if sym.startswith('_') or sym.startswith('$') else '_' + sym
+    labels = []
+    for sym in symbols:
+        s = asm_symbol(sym)
+        if s:
+            labels.append(s)
+    labels = list(dict.fromkeys(labels))
+    if labels:
+        for s in labels:
             lines.append(f'.globl {s}')
             lines.append(f'{s}:')
             lines.append('    .quad 0')
@@ -137,15 +156,12 @@ def main():
         shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True)
         tbd_files = sorted(dst.rglob('*.tbd'))
         print(f'Found {len(tbd_files)} .tbd files to convert', flush=True)
-        converted = 0
+        from concurrent.futures import ThreadPoolExecutor
+
+        jobs = []
         for tbd in tbd_files:
             rel = tbd.relative_to(dst)
-            install_name, symbols = parse_tbd(tbd)
-            if rel.parts and rel.parts[0] == 'System':
-                rel_fw = rel
-            else:
-                rel_fw = rel
-            parts = rel_fw.parts
+            parts = rel.parts
             fw_idx = next((i for i, p in enumerate(parts) if p.endswith('.framework')), None)
             if fw_idx is not None and tbd.name == parts[fw_idx][:-len('.framework')] + '.tbd':
                 out_dylib = dst.joinpath(*parts[:fw_idx + 1]) / parts[fw_idx][:-len('.framework')]
@@ -153,12 +169,28 @@ def main():
                 out_dylib = tbd.with_suffix('.dylib')
             else:
                 out_dylib = tbd.parent / (tbd.name[:-4])
+            jobs.append((tbd, rel, out_dylib))
+
+        def convert_one(job):
+            tbd, rel, out_dylib = job
+            install_name, symbols = parse_tbd(tbd)
             if not install_name:
                 install_name = '/usr/lib/' + out_dylib.name
             if not out_dylib.exists():
-                compile_stub_dylib(install_name, symbols, out_dylib, work)
-            converted += 1
-            # Move .tbd out of SDK
+                compile_stub_dylib(install_name, symbols, out_dylib, work, str(rel))
+            return rel
+
+        converted = 0
+        workers = min(8, (os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(convert_one, j) for j in jobs]
+            for fut in futs:
+                rel = fut.result()
+                converted += 1
+                if converted % 250 == 0:
+                    print(f'  converted {converted}/{len(jobs)}', flush=True)
+        # Move .tbd files out of SDK after all conversions finished
+        for tbd, rel, _ in jobs:
             bpath = backup / rel
             bpath.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(tbd), str(bpath))
