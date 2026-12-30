@@ -208,6 +208,9 @@ jobs:
             sudo ln -sf "/usr/lib/llvm-18/bin/llvm-$t" "/usr/local/bin/llvm-$t"
           done
 
+          # Mach-O llvm-objcopy compatibility (remove-section/globalize/redefine) + brew prefix shim
+          sudo bash device/scripts/linux-v4/install-llvm-compat.sh "$GITHUB_WORKSPACE/device"
+
           # Userspace shims
           sudo cp device/scripts/linux-v4/ios-tool-shim.py /opt/ios-user-shims/ios-tool-shim.py
           sudo chmod 755 /opt/ios-user-shims/ios-tool-shim.py
@@ -407,6 +410,9 @@ jobs:
             --tree "$GITHUB_WORKSPACE/${{ env.WORK }}/tree" \
             --device "$GITHUB_WORKSPACE/device" \
             --arch arm64e --ios-version 27.0
+          if [ -f ../device/scripts/linux-v4/fix-fileset-reference.py ]; then
+            python3 ../device/scripts/linux-v4/fix-fileset-reference.py --tree "$GITHUB_WORKSPACE/${{ env.WORK }}/tree"
+          fi
           cp ../device/scripts/build-xigua-v4-runtime-linux.py scripts/build-xigua-v4-runtime.py
           # Ensure device board.toml runtime tool points to the script in tree
           python3 ../device/scripts/prepare-data-seed.py --unixnu . --device ../device

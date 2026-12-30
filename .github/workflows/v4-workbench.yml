@@ -209,6 +209,9 @@ jobs:
             sudo ln -sf "/usr/lib/llvm-18/bin/llvm-$t" "/usr/local/bin/llvm-$t"
           done
 
+          # Mach-O llvm-objcopy compatibility (remove-section/globalize/redefine) + brew prefix shim
+          sudo bash device/scripts/linux-v4/install-llvm-compat.sh "$GITHUB_WORKSPACE/device"
+
           # Userspace shims
           sudo cp device/scripts/linux-v4/ios-tool-shim.py /opt/ios-user-shims/ios-tool-shim.py
           sudo chmod 755 /opt/ios-user-shims/ios-tool-shim.py
@@ -400,6 +403,9 @@ jobs:
               --device "$GITHUB_WORKSPACE/device" \
               --arch arm64e --ios-version 27.0
           fi
+          if [ -f ../device/scripts/linux-v4/fix-fileset-reference.py ]; then
+            python3 ../device/scripts/linux-v4/fix-fileset-reference.py --tree "$GITHUB_WORKSPACE/${{ env.WORK }}/tree"
+          fi
           cp ../device/scripts/build-xigua-v4-runtime-linux.py "$GITHUB_WORKSPACE/${{ env.WORK }}/tree/scripts/build-xigua-v4-runtime.py"
 
           python3 ../device/scripts/prepare-data-seed.py --unixnu . --device "$GITHUB_WORKSPACE/device"
@@ -486,6 +492,9 @@ jobs:
           Path('/tmp/wb_issue').write_text(str(issue))
 
           def post(body):
+              # GitHub comments cannot carry NUL bytes and gh -f arguments cannot
+              # pass them through argv; escape binary/control bytes from command output.
+              body = ''.join(c if (c in '\n\t\r' or ord(c) >= 32) else f'\\x{ord(c):02x}' for c in body)
               # GitHub comment max 65536 chars
               if len(body) > 60000:
                   body = body[:60000] + '\n... [truncated]'

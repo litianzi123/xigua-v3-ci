@@ -160,21 +160,25 @@ def patch_replay_file(path):
         last_s = s
 
     if 'from _ktarget import clean_args' not in out:
-        imp_lines = [
-            pos_offset(text, n.end_lineno, 0) for n in ast.parse(text).body
-            if isinstance(n, (ast.Import, ast.ImportFrom))
-        ]
-        anchor = max(imp_lines) if imp_lines else 0
-        line = '\nfrom _ktarget import clean_args\n'
-        if anchor > 0 and not out[anchor:anchor + 1] == '\n':
-            line = '\nfrom _ktarget import clean_args\n'
-        # find start of line at anchor position in original text: insert after end_lineno line
+        # Insert after the leading module docstring / imports, never after a late
+        # top-level import that sits below code which already uses clean_args.
+        tree = ast.parse(out)
+        insert_after = 0
+        for idx, node in enumerate(tree.body):
+            if idx == 0 and isinstance(node, ast.Expr) and isinstance(getattr(node, 'value', None), ast.Constant) and isinstance(node.value.value, str):
+                insert_after = node.end_lineno
+                continue
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                insert_after = node.end_lineno
+                continue
+            break
+        if insert_after == 0:
+            # No leading imports: keep shebang/encoding comments first.
+            lines = out.splitlines(keepends=True)
+            while insert_after < len(lines) and lines[insert_after].startswith('#') and insert_after < 2:
+                insert_after += 1
         lines = out.splitlines(keepends=True)
-        end_line_no = max(
-            (n.end_lineno for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))),
-            default=0,
-        )
-        lines.insert(end_line_no, 'from _ktarget import clean_args\n')
+        lines.insert(insert_after, 'from _ktarget import clean_args\n')
         out = ''.join(lines)
 
     ast.parse(out)
