@@ -304,7 +304,7 @@ def main():
         if request.get('bluetooth_tool'):
             bluetooth = work / 'bluetooth'
             with os_mount(request['os_image'], work / 'bt-os') as mount:
-                run(sys.executable, device / request['bluetooth_tool'], bluetooth, request['bluetooth_target'], '--os-root', mount)
+                run(sys.executable, device / request['bluetooth_tool'], bluetooth, request['bluetooth_target'], '--os-root', mount, *(['--component', request['bluetooth_component']] if request.get('bluetooth_component') else []))
             bluetooth_report = json.loads((bluetooth / 'report.json').read_text())
             dirs = []
             for prefix, relative in bluetooth_report['directories'].items():

@@ -52,7 +52,7 @@ archives = [
   "stage-aston-accelerator-abi.py",
   "build-adreno740-accelerator.py",
   "component:AppleKeyStoreState",
-  "device:scripts/build-xigua-v4-kernel.py",
+  "build-xigua-v4-kernel.py",
   "build-fileset-release-reference.py --tree . --lto",
 ]
 
@@ -164,7 +164,7 @@ text_fixups = [
 ]
 
 [payload.runtime]
-tool = "device:scripts/build-xigua-v4-runtime.py"
+tool = "scripts/build-xigua-v4-runtime.py"
 data_seed_tool = "scripts/make-data-seed.py"
 target = "ios27"
 build = "24A446"
