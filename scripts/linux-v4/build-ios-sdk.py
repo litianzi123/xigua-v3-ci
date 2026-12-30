@@ -22,6 +22,31 @@ REAL_CLANG = '/opt/unixnu-linux/llvm/bin/clang'
 LD = str(CLT / 'bin/ld')
 
 
+def find_ld64_lld():
+    """cctools ld64 refuses to link a dylib without libSystem.dylib (chicken-and-egg while
+    bootstrapping the stub SDK), so prefer LLVM's ld64.lld for the stub dylibs."""
+    cands = []
+    try:
+        for p in sorted(Path('/usr/lib').glob('llvm-*/bin/ld64.lld')):
+            cands.append(str(p))
+    except Exception:
+        pass
+    for p in ('/usr/lib/llvm-18/bin/ld64.lld', '/usr/bin/ld64.lld'):
+        if Path(p).is_file():
+            cands.append(p)
+    for n in ('ld64.lld-18', 'ld64.lld'):
+        w = shutil.which(n)
+        if w:
+            cands.append(w)
+    for c in cands:
+        if Path(c).is_file():
+            return c
+    return None
+
+
+LD64_LLD = find_ld64_lld()
+
+
 def run(cmd, **kw):
     print('+', ' '.join(str(c) for c in cmd), flush=True)
     subprocess.run([str(c) for c in cmd], check=True, **kw)
@@ -86,8 +111,17 @@ def compile_stub_dylib(install_name, symbols, out_dylib, work):
         lines.append('    .quad 0')
     asm_path.write_text('\n'.join(lines) + '\n')
     run([REAL_CLANG, '-target', 'arm64e-apple-ios16.0', '-c', str(asm_path), '-o', str(obj_path)])
-    run([LD, '-dylib', '-arch', 'arm64e', '-platform_version', 'ios', '16.0', '16.0',
-         '-install_name', install_name, '-o', str(out_dylib), str(obj_path)])
+    link_args = ['-dylib', '-arch', 'arm64e', '-platform_version', 'ios', '16.0', '16.0',
+                 '-install_name', install_name, '-o', str(out_dylib), str(obj_path)]
+    if LD64_LLD:
+        try:
+            run([LD64_LLD] + link_args)
+            return
+        except subprocess.CalledProcessError:
+            print('ld64.lld failed; falling back to CLT ld', flush=True)
+            if out_dylib.exists():
+                out_dylib.unlink()
+    run([LD] + link_args)
 
 
 def main():
