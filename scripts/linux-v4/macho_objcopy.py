@@ -18,9 +18,15 @@ from pathlib import Path
 
 MH_MAGIC_64 = 0xFEEDFACF
 MH_OBJECT = 1
+CPU_TYPE_ARM64 = 0x0100000C
 LC_SYMTAB = 0x2
 LC_DYSYMTAB = 0xB
 LC_SEGMENT_64 = 0x19
+# arm64 relocation types (r_type, bits 28..31 of r_info).  ADDEND entries
+# precede the relocation they adjust and store the addend literal, not a
+# symbol index or section ordinal, in r_symbolnum.
+ARM64_RELOC_ADDEND = 10
+ARM64_RELOC_SUBTRACTOR = 1
 N_STAB = 0xE0
 N_PEXT = 0x10
 N_TYPE = 0x0E
@@ -193,6 +199,14 @@ def apply_macho(data, remove_sections=(), globalize=(), renames=None):
                 s['n_type'] = (s['n_type'] & ~N_PEXT) | N_EXT
 
     kept = [s for s in raw_syms if s['orig_index'] not in drop_syms]
+    # Relocating a section list shifts every later section ordinal; keep each
+    # surviving symbol's n_sect pointing at the same section after compaction.
+    for s in kept:
+        if s['n_sect']:
+            mapped = ord_map.get(s['n_sect'])
+            if mapped is None:
+                die(f'symbol {s["name"]!r} still defined in removed section {s["n_sect"]}')
+            s['n_sect'] = mapped
 
     def category(s):
         if (s['n_type'] & N_TYPE) == N_UNDF and s['n_sect'] == 0:
@@ -207,8 +221,14 @@ def apply_macho(data, remove_sections=(), globalize=(), renames=None):
     for new_i, s in enumerate(ordered):
         old_to_new[s['orig_index']] = new_i
 
-    # Update relocations in surviving sections: r_symbolnum may be a symbol
-    # index (r_extern=1) or a section ordinal (r_extern=0).
+    # Update relocations in surviving sections: r_symbolnum is a symbol index
+    # (r_extern=1), a section ordinal (r_extern=0) or, for an arm64
+    # ARM64_RELOC_ADDEND entry that pairs with the relocation after it, a
+    # literal addend.  ADDEND entries are kept verbatim.  Relocations that
+    # point at a removed section or dropped symbol are discarded together
+    # with a paired ADDEND; if any are filtered, write a compacted relocation
+    # table at the end of the file and repoint the section header at it.
+    is_arm64 = cputype == CPU_TYPE_ARM64
     new_data = bytearray(data)
     for s in sections:
         if s['ordinal'] in removed_ord:
@@ -222,22 +242,60 @@ def apply_macho(data, remove_sections=(), globalize=(), renames=None):
             continue
         if s['reloff'] + s['nreloc'] * 8 > len(new_data):
             die('relocation table out of range')
+        kept_relocs = bytearray()
+        pending_addend = None
         for r in range(s['nreloc']):
             ro = s['reloff'] + r * 8
             addr, word = struct.unpack_from('<II', new_data, ro)
+            rtype = (word >> 28) & 0xF
             symnum = word & 0xFFFFFF
             r_extern = bool(word & (1 << 27))
+            if is_arm64 and rtype == ARM64_RELOC_ADDEND:
+                # r_symbolnum holds the addend literal; it pairs with the next
+                # relocation and is neither remapped nor resolved.
+                if pending_addend is not None:
+                    die('ARM64_RELOC_ADDEND without a following relocation')
+                pending_addend = struct.pack('<II', addr, word)
+                continue
+            drop = False
             if r_extern:
                 if symnum not in old_to_new:
-                    die(f'relocation references removed symbol index {symnum}')
-                symnum = old_to_new[symnum]
+                    # Symbol was defined in a removed section (e.g. a static
+                    # initializer); its relocations die with that section.
+                    drop = True
+                else:
+                    symnum = old_to_new[symnum]
             else:
-                mapped = ord_map.get(symnum, None)
+                if symnum not in ord_map:
+                    die(f'relocation type {rtype} references invalid section ordinal {symnum}')
+                mapped = ord_map[symnum]
                 if mapped is None:
-                    die(f'relocation references removed section ordinal {symnum}')
-                symnum = mapped
+                    drop = True
+                else:
+                    symnum = mapped
+            if drop:
+                pending_addend = None
+                continue
+            if pending_addend is not None:
+                kept_relocs += pending_addend
+                pending_addend = None
             word = (word & ~0xFFFFFF) | (symnum & 0xFFFFFF)
-            struct.pack_into('<II', new_data, ro, addr, word)
+            kept_relocs += struct.pack('<II', addr, word)
+        if pending_addend is not None:
+            die('ARM64_RELOC_ADDEND without a following relocation')
+        new_nreloc = len(kept_relocs) // 8
+        if new_nreloc == s['nreloc']:
+            new_data[s['reloff']:s['reloff'] + s['nreloc'] * 8] = kept_relocs
+        else:
+            if new_nreloc == 0:
+                new_reloff = 0
+            else:
+                new_data.extend(b'\0' * (align_up(len(new_data)) - len(new_data)))
+                new_reloff = len(new_data)
+                new_data.extend(kept_relocs)
+            struct.pack_into('<II', new_data, s['section_off'] + 56, new_reloff, new_nreloc)
+            s['reloff'] = new_reloff
+            s['nreloc'] = new_nreloc
 
     # Rebuild symbol table (in place at symoff; nsyms never grows) and append a
     # fresh string table at the end of the file so no existing offsets move.
