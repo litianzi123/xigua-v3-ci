@@ -224,7 +224,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /opt/ios-stub-sdk
-          key: ios-stub-sdk-16.5-v1
+          key: ios-stub-sdk-16.5-v2
 
       - name: Build iOS stub SDK from theos iPhoneOS16.5.sdk
         if: steps.sdk-cache.outputs.cache-hit != 'true'
