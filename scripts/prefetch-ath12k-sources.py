@@ -46,6 +46,23 @@ def main():
         if missing:
             raise SystemExit(f'{name}: missing after checkout: {", ".join(missing)}')
         print(f'fetch {name}: {source["ref"]} {head}, {len(source["required"])} required files present')
+    # Pre-download the wpa_supplicant archive with curl retries (w1.fi occasionally resets TLS; urllib in fetch-sources.py has no retry).
+    import hashlib
+    sup = lock.get('supplicant')
+    if sup:
+        archive = root / 'deps' / sup['archive']
+        if not archive.is_file() or hashlib.sha256(archive.read_bytes()).hexdigest() != sup['sha256']:
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            part = archive.with_suffix('.part')
+            part.unlink(missing_ok=True)
+            subprocess.run(['curl', '-fL', '--connect-timeout', '20', '--max-time', '300',
+                            '--retry', '10', '--retry-delay', '4', '--retry-all-errors',
+                            '-o', str(part), sup['url']], check=True)
+            if hashlib.sha256(part.read_bytes()).hexdigest() != sup['sha256']:
+                part.unlink(missing_ok=True)
+                raise SystemExit('supplicant archive sha256 mismatch after curl download')
+            part.replace(archive)
+            print(f'fetched supplicant archive via curl -> {archive}')
     # Then the module's own fetch: the wpa_supplicant release archive (hash-checked and unpacked) and the identity check of every
     # source. The payload's runtime builds the supplicant (build-wifi-userspace.py, its prepare-supplicant.py only checks) before
     # the kernel build would run this through build-ath12k-wifi.py.
