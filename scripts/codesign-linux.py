@@ -96,7 +96,8 @@ def build_codedirectory(slice_prefix, identifier, ent_xml, flags, page_size, pla
     ident_offset = 40
     hash_offset = align_up(ident_offset + len(ident_bytes), 4)
     if n_special:
-        hash_offset = align_up(hash_offset + 0, 4)
+        # special slot hashes (entitlements at -5) live before the code slot hashes
+        hash_offset += n_special * hash_size
     total_len = hash_offset + n_code * hash_size
     cd = bytearray(total_len)
     page_bits = int(round(math.log2(page_size)))
@@ -241,46 +242,51 @@ def sign_slice(sbytes, opts):
     else:
         new_off = align_up(max(non_linkedit_max, linkedit['fileoff'] + linkedit['filesize']), 16)
 
-    # Iterate once in case codeLimit changes page slot count slightly (fixed by new_off).
-    code_limit = new_off
-    n_code = (code_limit + page_size - 1) // page_size
-    ident_len = len(identifier.encode('utf-8')) + 1
-    hash_offset = align_up(40 + ident_len, 4)
-    est_cd_len = hash_offset + n_code * 32
-    est_ent_len = align_up(8 + len(ent_xml), 4) if ent_xml else 0
-    est_count = 2 if ent_xml else 1
-    est_super_len = 12 + 8 * est_count + align_up(est_cd_len, 4) + est_ent_len
+    def layout_for(off):
+        n_code = (off + page_size - 1) // page_size
+        ident_len = len(identifier.encode('utf-8')) + 1
+        n_special = 5 if ent_xml else 0
+        hash_off = align_up(40 + ident_len, 4) + n_special * 32
+        cd_len = hash_off + n_code * 32
+        ent_len = align_up(8 + len(ent_xml), 4) if ent_xml else 0
+        count = 2 if ent_xml else 1
+        super_len = 12 + 8 * count + align_up(cd_len, 4) + ent_len
+        return n_code, hash_off, cd_len, super_len
+
+    new_off = align_up(new_off, 16)
+    n_code, hash_offset, cd_len, super_len = layout_for(new_off)
     # Ensure signature fits in place before any following segment or EOF.
     ceiling = len(sbytes)
     for seg in info['segments']:
         if seg['fileoff'] >= new_off and seg['off'] != (linkedit['off'] if linkedit else -1):
             ceiling = min(ceiling, seg['fileoff'])
-    if new_off + est_super_len > ceiling:
+    if new_off + super_len > ceiling:
         new_off = align_up(max(non_linkedit_max, linkedit['fileoff'] + linkedit['filesize']), 16)
-        code_limit = new_off
+        n_code, hash_offset, cd_len, super_len = layout_for(new_off)
 
+    if not info['cs_cmd']:
+        fail('Mach-O has no LC_CODE_SIGNATURE load command to patch')
+
+    end_pos = new_off + super_len
     buf = bytearray(sbytes)
-    if new_off + est_super_len > len(buf):
-        buf.extend(b'\x00' * (new_off + est_super_len - len(buf)))
-    prefix = bytes(buf[:new_off])
-    cd_bytes = build_codedirectory(prefix, identifier, ent_xml, flags, page_size, old_platform)
-    superblob = build_superblob(cd_bytes, ent_xml)
-    end_pos = new_off + len(superblob)
     if end_pos > len(buf):
         buf.extend(b'\x00' * (end_pos - len(buf)))
-    buf[new_off:end_pos] = superblob
-    # Truncate trailing zero tail only when signature was at EOF and old signature ended at EOF.
+    # Patch LC_CODE_SIGNATURE and __LINKEDIT sizes BEFORE hashing: both live in page 0,
+    # and patching them after build_codedirectory invalidates the page-0 code slot hash.
+    cso = info['cs_cmd'][0]
+    struct.pack_into('<II', buf, cso + 8, new_off, super_len)
     if linkedit['off'] is not None:
         so = linkedit['off']
         new_fs = max(linkedit['filesize'], end_pos - linkedit['fileoff'])
         new_vm = max(linkedit['vmsize'], align_up(new_fs, 0x4000))
         struct.pack_into('<Q', buf, so + 32, new_vm)
         struct.pack_into('<Q', buf, so + 48, new_fs)
-    if info['cs_cmd']:
-        cso = info['cs_cmd'][0]
-        struct.pack_into('<II', buf, cso + 8, new_off, len(superblob))
-    else:
-        fail('Mach-O has no LC_CODE_SIGNATURE load command to patch')
+    prefix = bytes(buf[:new_off])
+    cd_bytes = build_codedirectory(prefix, identifier, ent_xml, flags, page_size, old_platform)
+    superblob = build_superblob(cd_bytes, ent_xml)
+    if len(superblob) != super_len or len(cd_bytes) != cd_len:
+        fail(f'internal layout mismatch: superblob {len(superblob)} vs {super_len}, cd {len(cd_bytes)} vs {cd_len}')
+    buf[new_off:end_pos] = superblob
     return bytes(buf), cd_bytes
 
 
