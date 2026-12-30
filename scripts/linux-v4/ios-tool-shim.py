@@ -159,11 +159,20 @@ def tbd_to_dylib(tbd_arg):
             install_name = '/usr/lib/' + p.with_suffix('.dylib').name
         asm_path = STUB_CACHE / f'{h}.s'
         obj_path = STUB_CACHE / f'{h}.o'
-        lines = ['.text', '.p2align 3']
+        sym_re = re.compile(r'^[A-Za-z_.$][A-Za-z0-9_.$]*$')
+        labels = []
         for sym in symbols:
+            if sym.startswith('$ld$'):
+                continue
             s = sym if sym.startswith('_') or sym.startswith('$') else '_' + sym
-            lines += [f'.globl {s}', f'{s}:', '    .quad 0']
-        if not symbols:
+            if sym_re.match(s):
+                labels.append(s)
+        labels = list(dict.fromkeys(labels))
+        lines = ['.text', '.p2align 3']
+        if labels:
+            for s in labels:
+                lines += [f'.globl {s}', f'{s}:', '    .quad 0']
+        else:
             lines += ['Lzero:', '    .quad 0']
         asm_path.write_text('\n'.join(lines) + '\n')
         subprocess.run([REAL_CLANG, '-target', 'arm64e-apple-ios16.0', '-c', str(asm_path), '-o', str(obj_path)], check=True)
