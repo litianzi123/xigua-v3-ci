@@ -9,7 +9,7 @@ permissions:
 
 concurrency:
   group: v4-workbench
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   WORK: UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27
@@ -395,7 +395,7 @@ jobs:
           ./unixnu tree -D ../device
           cp ../device/scripts/build-xigua-v4-runtime-linux.py "$GITHUB_WORKSPACE/${{ env.WORK }}/tree/scripts/build-xigua-v4-runtime.py"
 
-          python3 ../device/scripts/prepare-data-seed.py --unixnu .
+          python3 ../device/scripts/prepare-data-seed.py --unixnu . --device "$GITHUB_WORKSPACE/device"
           DATA_SEED="$GITHUB_WORKSPACE/${{ env.WORK }}/runtime/data.dbr"
           test -f "$DATA_SEED"
 
