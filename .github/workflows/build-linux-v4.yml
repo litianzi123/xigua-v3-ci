@@ -1,0 +1,504 @@
+name: build-linux-v4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-linux-v4
+  cancel-in-progress: false
+
+env:
+  WORK: UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27
+  CLT: /opt/unixnu-linux/CommandLineTools/usr
+
+jobs:
+  boot-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: checkout device repo (v4-fullstack)
+        uses: actions/checkout@v4
+        with:
+          ref: v4-fullstack
+          path: device
+          fetch-depth: 1
+
+      - name: checkout UniXNU (pin 00f47f6)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 00f47f6875749dec49bb782718dff1de28006856
+          path: UniXNU
+          submodules: false
+
+      - name: UniXNU submodules
+        working-directory: UniXNU
+        run: |
+          set -e
+          for p in $(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}'); do
+            [ "$p" = drivers/AppleKeyStoreState ] && continue
+            ok=0
+            for i in 1 2 3; do
+              if git submodule update --init --recursive -- "$p"; then ok=1; break; fi
+              echo "::warning::submodule $p attempt $i failed"; sleep 15
+            done
+            [ "$ok" = 1 ] || { echo "::error::submodule $p failed"; exit 1; }
+          done
+          if ! git submodule update --init --recursive -- drivers/AppleKeyStoreState; then
+            git -C drivers/AppleKeyStoreState fetch -q origin 58e5461ed3b751e4c91426b72d8686419abe9550 || true
+            git -C drivers/AppleKeyStoreState checkout -q --detach 58e5461ed3b751e4c91426b72d8686419abe9550
+            git update-index --cacheinfo 160000,58e5461ed3b751e4c91426b72d8686419abe9550,drivers/AppleKeyStoreState
+            echo "::warning::AppleKeyStoreState at 58e5461 instead of the unfetchable pin"
+          fi
+          git submodule status --recursive | head -40
+
+      - name: checkout Mu-Silicium
+        uses: actions/checkout@v4
+        with:
+          repository: Project-Silicium/Mu-Silicium
+          ref: 147965d764700d020b3b76b025573d617592dabf
+          path: Mu-Silicium
+          sparse-checkout: |
+            Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib
+            BootShim
+            Resources
+            BaseTools
+
+      - name: PJA110 UEFI config (pja110.toml)
+        run: |
+          set -e
+          mkdir -p Mu-Silicium/Resources/Configs
+          cat > Mu-Silicium/Resources/Configs/pja110.toml <<'EOF'
+          [boot_shim]
+          requires_kernel_header = true
+          [uefi_fd]
+          base = 0xA7100000
+          size = 0x300000
+          [boot_image]
+          header_version = 4
+          base = 0x00000000
+          kernel_offset = 0x00008000
+          tags_offset = 0x01e00000
+          pagesize = 4096
+          append_dtb = true
+          requires_kernel_header = true
+          kernel_compression = "gzip"
+          ramdisk_compression = "uefi-chunks"
+          embed_ramdisk_in_kernel = true
+          EOF
+          test -f Mu-Silicium/BootShim/BootShim.S
+          test -f Mu-Silicium/Resources/Scripts/mkbootimg.py
+          test -f Mu-Silicium/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h
+
+      - name: Install host apt packages and ipsw
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang-18 llvm-18 llvm-18-dev libclang-18-dev lld-18 \
+            cmake ninja-build git patch pkg-config flex bison python3 python3-yaml \
+            xz-utils bzip2 cpio rsync curl wget tcsh unifdef m4 make \
+            libbsd-dev uuid-dev libssl-dev zlib1g-dev liblzma-dev \
+            mtools device-tree-compiler glslang-tools spirv-tools \
+            perl zip unzip file bc kmod
+          sudo apt-get install -y apfs-fuse fuse3 libfuse3-dev || echo "::warning::apfs-fuse install failed, will rely on ipsw extract"
+          sudo ln -sf /usr/lib/llvm-18/bin/llvm-config /usr/local/bin/llvm-config
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          mkdir -p "$RUNNER_TEMP/ipsw"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/ipsw/ipsw.tar.gz" \
+            https://github.com/blacktop/ipsw/releases/download/v3.1.743/ipsw_3.1.743_linux_x86_64.tar.gz
+          tar -xzf "$RUNNER_TEMP/ipsw/ipsw.tar.gz" -C "$RUNNER_TEMP/ipsw"
+          IPSW_BIN=$(find "$RUNNER_TEMP/ipsw" -maxdepth 2 -type f -name ipsw | head -1)
+          sudo cp "$IPSW_BIN" /usr/local/bin/ipsw
+          sudo chmod 755 /usr/local/bin/ipsw
+          /usr/local/bin/ipsw version || true
+          llvm-config-18 --version
+
+      - name: Prepare toolchain directories
+        run: |
+          sudo mkdir -p /opt/unixnu-linux /opt/ios-stub-sdk /opt/ios-user-shims /opt/llvm-shim
+          sudo chown -R "$USER:$USER" /opt/unixnu-linux /opt/ios-stub-sdk /opt/ios-user-shims /opt/llvm-shim
+
+      - name: Restore Linux toolchain cache
+        id: tc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /opt/unixnu-linux
+          key: unixnu-linux-toolchain-00f47f6-v1
+
+      - name: Build Linux cross toolchain (cache miss only)
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo -E python3 UniXNU/scripts/linux/setup-toolchain.py /opt/unixnu-linux \
+            --package-manager none --llvm-config /usr/lib/llvm-18/bin/llvm-config -j "$(nproc)"
+          sudo chown -R "$USER:$USER" /opt/unixnu-linux
+
+      - name: Save Linux toolchain cache
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /opt/unixnu-linux
+          key: unixnu-linux-toolchain-00f47f6-v1
+
+      - name: Deploy shims and LLVM helpers
+        run: |
+          set -e
+          sudo cp UniXNU/scripts/linux/xcrun /usr/bin/xcrun
+          sudo cp UniXNU/scripts/linux/plutil /usr/bin/plutil
+          sudo chmod 755 /usr/bin/xcrun /usr/bin/plutil
+          # Replace dummy codesign with our real Mach-O ad-hoc codesign implementation
+          sudo cp device/scripts/codesign-linux.py /usr/bin/codesign
+          sudo chmod 755 /usr/bin/codesign
+
+          # Ensure CLT has ar/ranlib/nm fallbacks from llvm-18 (llvm install only had clang)
+          for t in ar ranlib nm objcopy strings size strip; do
+            if [ ! -e "$CLT/bin/$t" ] && [ -e "/usr/lib/llvm-18/bin/llvm-$t" ]; then
+              sudo ln -sf "/usr/lib/llvm-18/bin/llvm-$t" "$CLT/bin/$t"
+            fi
+          done
+
+          # /opt/llvm-shim: llvm-* names expected by build-xigua-v4-kernel.py (LLVM_BIN)
+          for t in ar ranlib nm objcopy; do
+            ln -sf "/usr/lib/llvm-18/bin/llvm-$t" "/opt/llvm-shim/llvm-$t"
+            sudo ln -sf "/usr/lib/llvm-18/bin/llvm-$t" "/usr/local/bin/llvm-$t"
+          done
+
+          # Userspace shims
+          sudo cp device/scripts/linux-v4/ios-tool-shim.py /opt/ios-user-shims/ios-tool-shim.py
+          sudo chmod 755 /opt/ios-user-shims/ios-tool-shim.py
+          for n in clang clang++ xcrun libtool; do
+            ln -sf /opt/ios-user-shims/ios-tool-shim.py "/opt/ios-user-shims/$n"
+          done
+
+          echo "LLVM_BIN=/opt/llvm-shim" >> "$GITHUB_ENV"
+          echo "/opt/llvm-shim" >> "$GITHUB_PATH"
+          df -h
+
+      - name: Restore iOS stub SDK cache
+        id: sdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /opt/ios-stub-sdk
+          key: ios-stub-sdk-16.5-v1
+
+      - name: Build iOS stub SDK from theos iPhoneOS16.5.sdk
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/sdks"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/sdks/sdk.tar.xz" \
+            https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
+          tar -xJf "$RUNNER_TEMP/sdks/sdk.tar.xz" -C "$RUNNER_TEMP/sdks"
+          SRC_SDK=$(find "$RUNNER_TEMP/sdks" -maxdepth 2 -type d -name '*.sdk' | head -1)
+          test -d "$SRC_SDK"
+          python3 device/scripts/linux-v4/build-ios-sdk.py "$SRC_SDK" /opt/ios-stub-sdk
+
+      - name: Smoke test userspace compile, link and codesign
+        run: |
+          set -e
+          export PATH="/opt/ios-user-shims:/opt/llvm-shim:$PATH"
+          # Also test kernel env passthrough does not recurse
+          UNIXNU_SDKROOT=/tmp/fake-root "$CLT/bin/clang" --version | head -2
+
+          cat > /tmp/hello.c <<'EOF'
+          #include <stdio.h>
+          int main(void) { printf("hello ios\n"); return 0; }
+          EOF
+          xcrun clang -target arm64e-apple-ios27.0 /tmp/hello.c -o /tmp/hello_c
+          python3 - <<'PY'
+          b = open('/tmp/hello_c', 'rb').read(4)
+          assert b == b'\xcf\xfa\xed\xfe', f'not thin arm64 Mach-O: {b!r}'
+          PY
+          xcrun clang -target arm64e-apple-ios16.0 -dynamiclib /tmp/hello.c -o /tmp/libhello.dylib
+          codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 --identifier test.hello /tmp/hello_c
+          codesign --verify --strict /tmp/hello_c
+          codesign -d --verbose=4 /tmp/hello_c 2>&1 | grep -E '^CDHash=[0-9a-f]{40}$'
+          echo '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > /tmp/test.plist
+          codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 --identifier org.test.plist --detached /tmp/test.plist.sig /tmp/test.plist
+          codesign --verify --strict --detached /tmp/test.plist.sig /tmp/test.plist
+
+          cat > /tmp/hello_objc.m <<'EOF'
+          #import <Foundation/Foundation.h>
+          int main(void) { @autoreleasepool { NSString *s = @"ok"; (void)s.length; } return 0; }
+          EOF
+          xcrun clang++ -target arm64e-apple-ios27.0 -isysroot /opt/ios-stub-sdk -fobjc-arc \
+            /tmp/hello_objc.m -framework Foundation -o /tmp/hello_objc
+          codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 --identifier test.objc /tmp/hello_objc
+          codesign --verify --strict /tmp/hello_objc
+          echo "SMOKE TEST PASSED"
+
+      - name: driver checkouts
+        run: bash device/scripts/fetch-aston-drivers.sh device
+
+      - name: upstream Mesa patch
+        run: python3 device/scripts/fix-upstream-mesa-patch.py UniXNU
+
+      - name: iOS 27 profile and component patches
+        working-directory: UniXNU
+        run: |
+          for p in ../device/unixnu-patches/*.patch; do echo "apply $p"; git apply "$p"; done
+          for d in ../device/unixnu-patches/*/; do
+            [ -d "$d" ] || continue
+            c=$(basename "$d"); path=drivers/$c
+            [ -d "$path" ] || path=kits/$c
+            [ -d "$path" ] || { echo "no component checkout for $c"; exit 1; }
+            for p in "$d"*.patch; do
+              abs="$(cd "$(dirname "$p")" && pwd)/$(basename "$p")"
+              echo "apply $abs in $path"; git -C "$path" apply "$abs"
+            done
+          done
+          cp ../device/scripts/fileset-24A446-d94ap-symbols.json kits/XnuPrelink/fixtures/
+
+      - name: seed cache identity
+        id: seed-key
+        run: |
+          echo "key=xigua-ios27-data-$(printf '%s' 'd8d142c4b589513e' | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@v4
+        id: data-cache
+        with:
+          path: |
+            ${{ env.WORK }}/runtime/data.dbr
+            ${{ env.WORK }}/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}
+
+      - uses: actions/cache/restore@v4
+        id: os-dmg-cache
+        with:
+          path: |
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg.json
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg.aea.json
+          key: xigua-os-dmg-24A446-043-69909-664-v1
+
+      - name: HARD GUARD - Data seed must come from cache
+        run: |
+          set -e
+          SEED="$GITHUB_WORKSPACE/${{ env.WORK }}/runtime/data.dbr"
+          ls -lh "$SEED" || true
+          if [ ! -f "$SEED" ]; then
+            echo "::error::data.dbr seed cache MISS — refusing to rebuild Data seed (preserving phone Data UUID)"
+            exit 1
+          fi
+          echo "Data seed cache HIT (cache-hit=${{ steps.data-cache.outputs.cache-hit }})"
+
+      - name: Restore OS subset cache
+        id: subset-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/os-subset-24A446
+          key: xigua-os-subset-24A446-v4-linux-v1
+
+      - name: Extract OS subset from cached OS DMG
+        if: steps.subset-cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          DMG="$GITHUB_WORKSPACE/UniXNU/out/ipsw/24A446/043-69909-664.dmg"
+          ls -lh "$DMG"
+          python3 device/scripts/linux-v4/os-subset-extract.py "$DMG" "$GITHUB_WORKSPACE/.cache/os-subset-24A446"
+
+      - name: Save OS subset cache
+        if: steps.subset-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/os-subset-24A446
+          key: xigua-os-subset-24A446-v4-linux-v1
+
+      - name: kernel, runtime Data seed and payload (Linux V4)
+        working-directory: UniXNU
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: d8d142c4b589513e
+          UNIXNU_DEVICE: ${{ github.workspace }}/device
+          UNIXNU_UEFI: ${{ github.workspace }}/Mu-Silicium
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          UNIXNU_SEED_FIRST_BOOT_MIGRATION: "1"
+          INIT_DATA: "false"
+        run: |
+          set -o pipefail
+          trap 'df -h . || true' EXIT
+          export PATH="/opt/ios-user-shims:/opt/llvm-shim:/usr/local/bin:$PATH"
+          export XIGUA_OS_SUBSET="$GITHUB_WORKSPACE/.cache/os-subset-24A446"
+
+          # Put Linux runtime script in place BEFORE tree assemble and prepare-data-seed
+          cp ../device/scripts/build-xigua-v4-runtime-linux.py ../device/scripts/build-xigua-v4-runtime.py
+          cp ../device/scripts/build-xigua-v4-runtime-linux.py scripts/build-xigua-v4-runtime.py
+
+          ./unixnu defconfig xigua_ios27_defconfig -D ../device
+          ./unixnu fetch -D ../device
+          ./unixnu tree -D ../device
+
+          # Ensure assembled tree also has our Linux runtime script and Linux kernel build deps
+          cp ../device/scripts/build-xigua-v4-runtime-linux.py "$GITHUB_WORKSPACE/${{ env.WORK }}/tree/scripts/build-xigua-v4-runtime.py"
+          cp ../device/scripts/build-xigua-v4-runtime-linux.py scripts/build-xigua-v4-runtime.py
+          # Ensure device board.toml runtime tool points to the script in tree
+          python3 ../device/scripts/prepare-data-seed.py --unixnu . --device ../device
+
+          DATA_SEED="$GITHUB_WORKSPACE/${{ env.WORK }}/runtime/data.dbr"
+          test -f "$DATA_SEED" || { echo "::error::data.dbr missing after prepare-data-seed"; exit 1; }
+
+          ZAP_DIR="../device/.cache/firmware/aston-gpu/qcom/sm8550/aston"
+          mkdir -p "$ZAP_DIR"
+          gh release download v3-firmware-cache -R litianzi123/xigua-v3-ci -p a740_zap.mbn -D "$ZAP_DIR" --clobber
+          python3 - <<'PYZAP'
+          import hashlib, pathlib
+          p = pathlib.Path("../device/.cache/firmware/aston-gpu/qcom/sm8550/aston/a740_zap.mbn")
+          b = p.read_bytes()
+          assert len(b) == 12088 and hashlib.sha256(b).hexdigest() == "113e5f816e71a1fd7ec7bee61a20022f2bda54e11b00c8181cfd6383e76fea80", "ZAP pin mismatch"
+          print("ZAP firmware verified:", p, len(b))
+          PYZAP
+
+          python3 - <<'PYKC'
+          import sys
+          sys.path.insert(0, "scripts")
+          from unixnu import cli, ipsw
+          from unixnu.config import Context
+          args = cli.parser().parse_args(["build", "kernel", "payload", "-D", "../device"])
+          ctx = Context(args)
+          kc = ipsw.kernelcache(ctx, ipsw.Ipsw(ctx))
+          print("kernelcache.decompressed ready:", kc)
+          PYKC
+
+          NCPU=$(nproc)
+          HA=X64
+          build_tc() {
+            local src="$1" edk
+            edk=$(cd "$src/../../.." && pwd)
+            make -C "$src" -f GNUmakefile -j"$NCPU" \
+              PYTHON_COMMAND=python3 CC=clang-18 CXX=clang++-18 \
+              EDK2_PATH="$edk" HOST_ARCH="$HA" EXTRA_OPTFLAGS="-Wno-error" \
+              TianoCompress
+          }
+          SRC=$(find "$GITHUB_WORKSPACE" -type d -path "*/BaseTools/Source/C" 2>/dev/null | head -1 || true)
+          if [ -z "$SRC" ] || ! build_tc "$SRC"; then
+            echo "Cloning mu_basecore to build TianoCompress"
+            rm -rf "$RUNNER_TEMP/mu_basecore"
+            git clone --depth 1 https://github.com/microsoft/mu_basecore.git "$RUNNER_TEMP/mu_basecore"
+            SRC="$RUNNER_TEMP/mu_basecore/BaseTools/Source/C"
+            build_tc "$SRC"
+          fi
+          TC_BIN="$SRC/bin/TianoCompress"
+          if [ ! -x "$TC_BIN" ]; then
+            TC_BIN=$(find "$(dirname "$SRC")" -name TianoCompress -type f -perm -u+x 2>/dev/null | head -1 || true)
+          fi
+          [ -n "$TC_BIN" ] && [ -f "$TC_BIN" ] || { echo "::error::TianoCompress binary not found after build"; exit 1; }
+          sudo cp "$TC_BIN" /usr/local/bin/TianoCompress
+          sudo chmod 755 /usr/local/bin/TianoCompress
+          hash -r
+          echo "TianoCompress: $(command -v TianoCompress)"
+
+          # ---- V4 build: runtime runs before kernel/prelink on first attempt ----
+          set +e
+          ./unixnu build kernel payload -D ../device --uefi ../Mu-Silicium 2>&1 | tee ../ci-build.log
+          RC1=${PIPESTATUS[0]}
+          set -e
+          echo "First build rc=$RC1"
+
+          PAYLOAD_IMG="$GITHUB_WORKSPACE/${{ env.WORK }}/payload/payload.img"
+          if [ "$RC1" != "0" ] || [ ! -f "$PAYLOAD_IMG" ]; then
+            echo "First build failed or payload missing -> running prelink autocut"
+            set +e
+            python3 ../device/scripts/linux-v4/prelink-autocut.py --unixnu . --device ../device 2>&1 | tee ../autocut.log
+            RC_CUT=${PIPESTATUS[0]}
+            set -e
+            echo "autocut rc=$RC_CUT"
+            if [ "$RC_CUT" = "0" ]; then
+              set +e
+              ./unixnu build prelink payload -D ../device --uefi ../Mu-Silicium 2>&1 | tee -a ../ci-build.log
+              RC2=${PIPESTATUS[0]}
+              set -e
+              if [ "$RC2" != "0" ] && grep -Eqi 'UUID|rebuild the kernel' ../ci-build.log; then
+                echo "Seed UUID changed after kernel rebuild -> full kernel+payload rebuild"
+                ./unixnu build kernel payload -D ../device --uefi ../Mu-Silicium 2>&1 | tee -a ../ci-build.log
+              elif [ "$RC2" != "0" ]; then
+                # Last resort: run full kernel payload (rebuilds kernel if needed)
+                ./unixnu build kernel payload -D ../device --uefi ../Mu-Silicium 2>&1 | tee -a ../ci-build.log || true
+              fi
+            fi
+          fi
+          ls -lh "$PAYLOAD_IMG"
+          test -f "$PAYLOAD_IMG"
+
+      - name: pack and verify boot images (v4 full + menufw)
+        run: |
+          set -e
+          export PATH="/opt/llvm-shim:/usr/local/bin:$PATH"
+          mkdir -p out
+          PAYLOAD_IMG="$GITHUB_WORKSPACE/${{ env.WORK }}/payload/payload.img"
+          ls -lh "$PAYLOAD_IMG"
+          command -v TianoCompress
+          command -v llvm-objcopy
+          python3 "$GITHUB_WORKSPACE/device/scripts/pack-xigua-boot.py" \
+            --unixnu "$GITHUB_WORKSPACE/UniXNU" \
+            --uefi "$GITHUB_WORKSPACE/Mu-Silicium" \
+            --device "$GITHUB_WORKSPACE/device" \
+            --payload "$PAYLOAD_IMG" \
+            --out "$GITHUB_WORKSPACE/out"
+
+      - name: verify new boot arguments in payload.json
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path("UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27/payload/payload.json")
+          d = json.loads(p.read_text())
+          text = json.dumps(d)
+          assert "-apfs_shared_datavolume" in text, "missing -apfs_shared_datavolume in payload.json"
+          assert "sheng-touch=4" in text, "missing sheng-touch=4 in payload.json"
+          print("kernel_args verified in payload.json")
+          PY
+          sha256sum out/xigua-v3-boot.img out/xigua-v3-menufw.img | tee out/SHA256SUMS.txt
+
+      - name: upload xigua-v4-linux-images
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xigua-v4-linux-images
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            out/xigua-v3-boot.img
+            out/xigua-v3-boot.json
+            out/xigua-v3-menufw.img
+            out/xigua-v3-menufw.json
+            out/SHA256SUMS.txt
+            ${{ env.WORK }}/payload/payload.json
+
+      - name: upload V4 Linux release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v4-linux-boot-latest \
+            --repo litianzi123/xigua-v3-ci \
+            --title "xigua V4 Linux build" \
+            --notes "Linux-built V4 fullstack boot images (24A446)" \
+            --prerelease --latest=false || true
+          gh release upload v4-linux-boot-latest \
+            out/xigua-v3-boot.img out/xigua-v3-boot.json \
+            out/xigua-v3-menufw.img out/xigua-v3-menufw.json \
+            out/SHA256SUMS.txt \
+            --repo litianzi123/xigua-v3-ci --clobber
+
+      - name: upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-v4-failure-logs
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            ci-build.log
+            autocut.log
+            out/prelink-cut-summary.json
+            ${{ env.WORK }}/logs/*.log
