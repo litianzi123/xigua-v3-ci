@@ -197,11 +197,27 @@ XPC_HEADER = r'''#ifndef __XPC_XPC_H__
 #include <stddef.h>
 #include <stdbool.h>
 #include <dispatch/dispatch.h>
+#ifndef XPC_EXPORT
+#define XPC_EXPORT extern
+#endif
+#ifndef XPC_RETURNS_RETAINED
+#define XPC_RETURNS_RETAINED
+#endif
+#ifndef XPC_RETURNS_NOT_RETAINED
+#define XPC_RETURNS_NOT_RETAINED
+#endif
+#ifndef XPC_API_AVAILABLE
+#define XPC_API_AVAILABLE(...)
+#endif
+#ifndef XPC_SWIFT_UNAVAILABLE
+#define XPC_SWIFT_UNAVAILABLE(...)
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
 typedef void *xpc_object_t;
 typedef xpc_object_t xpc_connection_t;
+typedef xpc_object_t xpc_endpoint_t;
 typedef struct _xpc_type_s *xpc_type_t;
 typedef void (^xpc_handler_t)(xpc_object_t object);
 extern const struct _xpc_type_s _xpc_type_dictionary;
@@ -238,6 +254,9 @@ extern void xpc_dictionary_set_string(xpc_object_t xdict, const char *key, const
 extern xpc_connection_t xpc_dictionary_get_remote_connection(xpc_object_t xdict);
 extern void xpc_connection_send_message(xpc_connection_t connection, xpc_object_t message);
 extern xpc_connection_t xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq, uint64_t flags);
+extern xpc_connection_t xpc_connection_create(const char *name, dispatch_queue_t targetq);
+extern xpc_endpoint_t xpc_endpoint_create(xpc_connection_t connection);
+extern xpc_connection_t xpc_connection_create_from_endpoint(xpc_endpoint_t endpoint);
 extern void xpc_connection_set_target_queue(xpc_connection_t connection, dispatch_queue_t targetq);
 extern void xpc_connection_set_event_handler(xpc_connection_t connection, xpc_handler_t handler);
 extern void xpc_connection_resume(xpc_connection_t connection);
