@@ -142,16 +142,6 @@ def main():
         compile_from_record(c_rec, sdx70 / rel, o, extra=bb_inc + ['-DKERNEL=1'], is_cpp=False)
         objs.append(o)
 
-    # Ensure sheng_wifi_firmware_read symbol is present in archive
-    llvm_nm = LLVM_BIN / 'llvm-nm'
-    nm_out = subprocess.run([str(llvm_nm), str(archive)], capture_output=True, text=True).stdout
-    defined_wifi_fw = any(len(l.split()) >= 3 and l.split()[-1] == '_sheng_wifi_firmware_read' and l.split()[-2] not in ('U', 'u') for l in nm_out.splitlines())
-    wf_src = DEVICE / 'package/WifiFirmware.c'
-    if not defined_wifi_fw and wf_src.is_file():
-        o_fw = bb_out / 'WifiFirmware.o'
-        compile_from_record(json.loads((OBJ / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(',')), wf_src, o_fw, extra=bb_inc + ['-DKERNEL=1', '-mgeneral-regs-only'], is_cpp=False)
-        objs.append(o_fw)
-
     run('xcrun', 'ar', 'rcs', archive, *objs)
     rep['archive_sha256'] = hashlib.sha256(archive.read_bytes()).hexdigest()
     report_path.write_text(json.dumps(rep, indent=2) + '\n')

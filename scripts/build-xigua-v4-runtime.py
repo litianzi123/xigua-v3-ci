@@ -262,7 +262,7 @@ def main():
     seed = Path(request['data_ramdisk'])
     seed.parent.mkdir(parents=True, exist_ok=True)
     trust = Path(request['trust_cache']) if request.get('trust_cache') else None
-    pagesize = int(request.get('page_size') or os.environ.get('UNIXNU_PAGE_SIZE') or 16384)
+    pagesize = int(request.get('page_size') or os.environ.get('UNIXNU_PAGE_SIZE') or 4096)
 
     with tempfile.TemporaryDirectory(prefix='prepare-v4-', dir=str(out)) as td:
         work = Path(td)
