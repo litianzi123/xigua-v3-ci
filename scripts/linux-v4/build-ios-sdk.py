@@ -108,6 +108,24 @@ def parse_tbd(path):
     return install_name, sorted(symbols)
 
 
+def patch_macho_arm64e(path):
+    """ld64.lld records CPU_SUBTYPE_ARM64_ALL for -arch arm64e; ld64 refuses to link
+    arm64e targets against arm64 dylibs, so stamp the arm64e (ptrauth ABI) subtype."""
+    p = Path(path)
+    data = bytearray(p.read_bytes())
+    if len(data) < 32 or data[:4] != b'\xcf\xfa\xed\xfe':
+        return False
+    cputype = int.from_bytes(data[4:8], 'little')
+    if cputype != 0x0100000c:
+        return False
+    subtype = 0x80000002
+    if int.from_bytes(data[8:12], 'little') == subtype:
+        return True
+    data[8:12] = subtype.to_bytes(4, 'little')
+    p.write_bytes(data)
+    return True
+
+
 def compile_stub_dylib(install_name, symbols, out_dylib, work, seed=''):
     out_dylib.parent.mkdir(parents=True, exist_ok=True)
     h = hashlib.sha256((seed + '\n' + install_name + '\n' + '\n'.join(symbols)).encode()).hexdigest()[:20]
@@ -135,6 +153,7 @@ def compile_stub_dylib(install_name, symbols, out_dylib, work, seed=''):
     if LD64_LLD:
         try:
             run([LD64_LLD] + link_args)
+            patch_macho_arm64e(out_dylib)
             return
         except subprocess.CalledProcessError:
             print('ld64.lld failed; falling back to CLT ld', flush=True)
