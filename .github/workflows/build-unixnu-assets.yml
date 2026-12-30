@@ -1,0 +1,694 @@
+name: build-unixnu-assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_boot:
+        description: "Also build boot.img (kernel + payload + pack)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-unixnu-assets
+  cancel-in-progress: true
+
+env:
+  WORK: UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27
+
+jobs:
+  shrink-helper:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: checkout device repo
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: install aarch64 cross compiler
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: build and verify static f2fs-shrink
+        run: |
+          set -euo pipefail
+          SRC="device/scripts/dual_sys/f2fs-shrink.c"
+          mkdir -p out-shrink
+          gcc -O2 -Wall -Wextra -DF2FS_SELF_TEST_ONLY -o out-shrink/f2fs-shrink-host "$SRC"
+          ./out-shrink/f2fs-shrink-host self-test
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -o out-shrink/f2fs-shrink "$SRC"
+          chmod 755 out-shrink/f2fs-shrink
+          file out-shrink/f2fs-shrink
+          aarch64-linux-gnu-readelf -h out-shrink/f2fs-shrink | tee out-shrink/readelf.txt
+          grep -q "AArch64" out-shrink/readelf.txt
+          if aarch64-linux-gnu-readelf -l out-shrink/f2fs-shrink | grep -q "INTERP"; then
+            echo "::error::dynamic binary (INTERP present), want fully static"
+            exit 1
+          fi
+          cp "$SRC" out-shrink/f2fs-shrink.c
+          (cd out-shrink && sha256sum f2fs-shrink f2fs-shrink.c > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: upload f2fs-shrink
+        uses: actions/upload-artifact@v4
+        with:
+          name: f2fs-shrink-aarch64
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            out-shrink/f2fs-shrink
+            out-shrink/f2fs-shrink.c
+            out-shrink/SHA256SUMS.txt
+
+  unixnu-image:
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - name: checkout device repo
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: checkout UniXNU (pinned 00f47f6)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 00f47f6875749dec49bb782718dff1de28006856
+          path: UniXNU
+          submodules: false
+
+      - name: apply iOS 27 profile patches
+        working-directory: UniXNU
+        run: |
+          set -e
+          for p in ../device/unixnu-patches/*.patch; do echo "apply $p"; git apply "$p"; done
+
+      - name: install ipsw, openssl and zstd
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          HB=$(brew --prefix)
+          for i in 1 2 3; do
+            brew install blacktop/tap/ipsw && break
+            echo "::warning::brew install ipsw failed (attempt $i)"; sleep 30
+          done
+          for i in 1 2 3; do
+            brew install openssl@3 zstd && break
+            echo "::warning::brew install openssl@3 zstd failed (attempt $i)"; sleep 30
+          done
+          if ! command -v ipsw >/dev/null; then
+            dir="$RUNNER_TEMP/ipsw"; mkdir -p "$dir"
+            arch=$(uname -m)
+            asset=$(gh release view v3.1.743 -R blacktop/ipsw --json assets -q '.assets[].name' | grep -E "macOS" | grep "extras" | grep -E "${arch}" | head -1 || true)
+            if [ -z "$asset" ]; then
+              asset=$(gh release view v3.1.743 -R blacktop/ipsw --json assets -q '.assets[].name' | grep -E "macOS" | grep -E "${arch}" | head -1 || true)
+            fi
+            [ -n "$asset" ] || { echo "::error::no matching ipsw release asset for $arch"; exit 1; }
+            gh release download v3.1.743 -R blacktop/ipsw -p "$asset" -D "$dir"
+            tar -xzf "$dir/$asset" -C "$dir"
+            echo "$dir" >> "$GITHUB_PATH"
+            export PATH="$dir:$PATH"
+          fi
+          echo "$HB/opt/openssl@3/bin" >> "$GITHUB_PATH"
+          export PATH="$HB/opt/openssl@3/bin:$HB/bin:$PATH"
+          hash -r
+          command -v ipsw
+          openssl version
+          command -v zstd
+
+      - name: restore OS dmg cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg.json
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg.aea.json
+          key: xigua-os-dmg-24A446-043-69909-664-v1
+
+      - name: resolve IPSW disk images (OS and SystemOS)
+        working-directory: UniXNU
+        env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          UNIXNU_DEVICE: ${{ github.workspace }}/device
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig xigua_ios27_defconfig -D ../device
+          python3 - <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from unixnu import cli, ipsw
+          from unixnu.config import Context
+          args = cli.parser().parse_args(["build", "userdata", "-D", "../device"])
+          ctx = Context(args)
+          src = ipsw.Ipsw(ctx)
+          out = {}
+          for name, comp in [("OS", "OS"), ("SystemOS", "Cryptex1,SystemOS")]:
+              p = src.disk_image(comp)
+              print(f"{name} -> {p} ({p.stat().st_size} bytes)", flush=True)
+              out[name] = str(p.resolve())
+          Path("../image-paths.json").write_text(json.dumps(out, indent=2))
+          PY
+          df -h .
+
+      - name: build signed verified-root hash tables
+        run: |
+          set -euo pipefail
+          if [ -x /opt/homebrew/opt/openssl@3/bin/openssl ]; then
+            export PATH="/opt/homebrew/opt/openssl@3/bin:$PATH"
+          elif [ -x /usr/local/opt/openssl@3/bin/openssl ]; then
+            export PATH="/usr/local/opt/openssl@3/bin:$PATH"
+          fi
+          openssl version
+          OS_DMG=$(python3 -c 'import json; print(json.load(open("image-paths.json"))["OS"])')
+          SYS_DMG=$(python3 -c 'import json; print(json.load(open("image-paths.json"))["SystemOS"])')
+          python3 device/scripts/make-vroot-tables.py \
+            --unixnu "$GITHUB_WORKSPACE/UniXNU" \
+            --policies device/scripts/policies/ios-27.0.1-24A446 \
+            --out "$RUNNER_TEMP/vroot" \
+            "OS=$OS_DMG" "SystemOS=$SYS_DMG"
+          ls -l "$RUNNER_TEMP/vroot"
+          cat "$RUNNER_TEMP/vroot/vroot-tables.json"
+
+      - name: build userdata-root.img with vroot objects
+        working-directory: UniXNU
+        env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          UNIXNU_DEVICE: ${{ github.workspace }}/device
+        run: |
+          set -euo pipefail
+          ./unixnu build userdata -D ../device \
+            --object "OS.vroot=$RUNNER_TEMP/vroot/OS.vroot" \
+            --object "SystemOS.vroot=$RUNNER_TEMP/vroot/SystemOS.vroot"
+
+      - name: verify manifest capacity and all SHA-256 digests
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, pathlib, struct, tomllib
+          work = pathlib.Path("UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27/userdata")
+          img = work / "userdata-root.img"
+          rep = json.loads((work / "userdata-root.json").read_text())
+          bt = tomllib.loads(pathlib.Path("device/board.toml").read_text())
+          u = bt["userdata"]
+          cap = (u["last_lba"] - u["first_lba"] + 1) * u["lba_bytes"]
+          assert cap == 322122547200, f"unexpected unixnu capacity {cap}"
+          assert rep["userdata_bytes"] == cap
+          assert rep["image_bytes"] <= cap, f"image {rep['image_bytes']} > capacity {cap}"
+          names = {w["name"] for w in rep["windows"]}
+          assert {"OS", "SystemOS"}.issubset(names), f"missing windows: {names}"
+          objs = {o["name"]: o for o in rep["objects"]}
+          assert objs["OS.vroot"]["size"] == 79872000, objs.get("OS.vroot")
+          assert objs["SystemOS.vroot"]["size"] == 47054848, objs.get("SystemOS.vroot")
+
+          print("checking SHA-256 of every window and object inside image...", flush=True)
+          with img.open("rb") as f:
+              for item in rep["windows"] + rep["objects"]:
+                  f.seek(item["offset"])
+                  h = hashlib.sha256()
+                  left = item["size"]
+                  while left:
+                      chunk = f.read(min(8 << 20, left))
+                      assert chunk
+                      h.update(chunk)
+                      left -= len(chunk)
+                  assert h.hexdigest() == item["sha256"], f"sha mismatch for {item['name']}"
+                  print(f"  OK {item['name']}: offset={item['offset']} size={item['size']}", flush=True)
+
+          with img.open("rb") as f:
+              hdr = f.read(4096)
+          assert hdr[:8] == b"SHNGROOT"
+          ver, count, image_bytes = struct.unpack_from("<IIQ", hdr, 8)
+          assert ver == 2 and count == 4 and image_bytes == rep["image_bytes"], (ver, count, image_bytes)
+          assert hashlib.sha256(hdr[:4064]).digest() == hdr[4064:4096]
+          print("manifest v2 verified on disk: version=2 entries=4 total_bytes=", image_bytes, flush=True)
+          print("reported image_sha256:", rep["image_sha256"], flush=True)
+          PY
+          df -h .
+
+      - name: compress and split stream into 1700 MiB parts
+        run: |
+          set -euo pipefail
+          export PATH="$(brew --prefix)/bin:$PATH"
+          IMG="$GITHUB_WORKSPACE/UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27/userdata/userdata-root.img"
+          REPORT="$GITHUB_WORKSPACE/UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27/userdata/userdata-root.json"
+          mkdir -p "$RUNNER_TEMP/stream" "$RUNNER_TEMP/parts" out-image-meta
+          cp "$REPORT" out-image-meta/userdata-root.json
+          cp "$RUNNER_TEMP/vroot/vroot-tables.json" out-image-meta/vroot-tables.json
+
+          df -h "$RUNNER_TEMP"
+          zstd -1 -T0 --no-progress -c "$IMG" > "$RUNNER_TEMP/stream/image.zst"
+          EXT="zst"
+          COMPRESSOR="zstd"
+          ls -lh "$RUNNER_TEMP/stream/image.$EXT"
+
+          split -b 1700m -d -a 3 "$RUNNER_TEMP/stream/image.$EXT" "$RUNNER_TEMP/parts/chunk-"
+          STREAM_SHA=$(shasum -a 256 "$RUNNER_TEMP/stream/image.$EXT" | awk '{print $1}')
+          rm -f "$RUNNER_TEMP/stream/image.$EXT"
+          rm -f "$IMG"
+          rm -f "$(python3 -c 'import json; print(json.load(open("image-paths.json"))["SystemOS"])').aea"
+          df -h "$RUNNER_TEMP"
+          RAW_SHA=$(python3 -c 'import json; print(json.load(open("out-image-meta/userdata-root.json"))["image_sha256"])')
+          RAW_SIZE=$(python3 -c 'import json; print(json.load(open("out-image-meta/userdata-root.json"))["image_bytes"])')
+
+          : > out-image-meta/SHA256SUMS.txt
+          idx=0
+          for f in "$RUNNER_TEMP/parts"/chunk-*; do
+            part=$(printf "part-%03d.zstpart" "$idx")
+            mkdir -p "out-image-parts/$part"
+            mv "$f" "out-image-parts/$part/$part"
+            sha=$(shasum -a 256 "out-image-parts/$part/$part" | awk '{print $1}')
+            size=$(stat -f%z "out-image-parts/$part/$part")
+            echo "$sha  $part" >> out-image-meta/SHA256SUMS.txt
+            idx=$((idx + 1))
+          done
+
+          cat > out-image-meta/download-info.json <<EOF
+          {
+            "format_version": 1,
+            "compressor": "$COMPRESSOR",
+            "stream_extension": "$EXT",
+            "stream_sha256": "$STREAM_SHA",
+            "chunk_count": $idx,
+            "part_asset_suffix": ".zstpart",
+            "raw_image_size_bytes": $RAW_SIZE,
+            "raw_image_sha256": "$RAW_SHA",
+            "release_tag": "v3-unixnu-root-image"
+          }
+          EOF
+          cat out-image-meta/download-info.json
+          cat out-image-meta/SHA256SUMS.txt
+          du -sh out-image-parts
+          df -h "$RUNNER_TEMP"
+
+      - name: upload small manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-image-manifest
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            out-image-meta/userdata-root.json
+            out-image-meta/vroot-tables.json
+            out-image-meta/download-info.json
+            out-image-meta/SHA256SUMS.txt
+
+      - name: publish compressed parts to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v3-unixnu-root-image"
+          REPO="litianzi123/xigua-v3-ci"
+          if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$REPO" --target main \
+              --title "PJA110 unixnu root image (24A446 OS+SystemOS+vroot)" \
+              --notes "Compressed userdata-root.img parts (concatenate part-*.zstpart in numeric order -> zstd -d -> userdata-root.img). Verify with SHA256SUMS.txt and download-info.json."
+          fi
+          for round in 1 2 3 4 5; do
+            missing=0
+            for d in out-image-parts/part-*; do
+              name=$(basename "$d")
+              expected=$(awk -v n="$name" '$2 == n {print $1}' out-image-meta/SHA256SUMS.txt)
+              remote_size=$(gh release view "$TAG" -R "$REPO" --json assets -q ".assets[] | select(.name == \"$name\") | .size" || true)
+              local_size=$(stat -f%z "$d/$name")
+              if [ "$remote_size" != "$local_size" ] || [ -z "$remote_size" ]; then
+                echo "Uploading $name ($local_size bytes) attempt $round..."
+                for sub in 1 2 3; do
+                  if gh release upload "$TAG" "$d/$name" -R "$REPO" --clobber; then
+                    break
+                  fi
+                  echo "::warning::upload $name failed on sub-attempt $sub"
+                  sleep 20
+                done
+              fi
+              remote_size=$(gh release view "$TAG" -R "$REPO" --json assets -q ".assets[] | select(.name == \"$name\") | .size" || true)
+              if [ "$remote_size" != "$local_size" ]; then
+                echo "::warning::$name still missing or size mismatch (remote=$remote_size local=$local_size)"
+                missing=$((missing + 1))
+              fi
+            done
+            [ "$missing" -eq 0 ] && break
+            echo "Retry round $round: $missing parts still missing"
+            sleep 20
+          done
+          gh release upload "$TAG" out-image-meta/SHA256SUMS.txt out-image-meta/download-info.json out-image-meta/userdata-root.json out-image-meta/vroot-tables.json -R "$REPO" --clobber
+
+          # Final server-side verification of ALL parts and sizes
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          info = json.loads(open("out-image-meta/download-info.json").read())
+          expected = {}
+          for line in open("out-image-meta/SHA256SUMS.txt"):
+              sha, name = line.split()
+              expected[name] = sha
+          out = subprocess.check_output(["gh", "release", "view", info["release_tag"], "-R", "litianzi123/xigua-v3-ci", "--json", "assets"], text=True)
+          assets = {a["name"]: a["size"] for a in json.loads(out)["assets"]}
+          assert len(expected) == info["chunk_count"], (len(expected), info["chunk_count"])
+          total_bytes = 0
+          for name in sorted(expected):
+              local_size = os.path.getsize(os.path.join("out-image-parts", name, name))
+              assert assets.get(name) == local_size, f"{name}: remote {assets.get(name)} != local {local_size}"
+              total_bytes += local_size
+              print(f"VERIFIED RELEASE ASSET {name}: {local_size} bytes")
+          print(f"ALL {len(expected)} PARTS UPLOADED AND SIZE-VERIFIED, total compressed bytes = {total_bytes}")
+          PY
+
+  boot-image:
+    if: ${{ inputs.build_boot }}
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - name: sparse checkout pattern mode
+        run: git config --global core.sparseCheckoutCone false
+
+      - name: checkout device repo
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: checkout UniXNU (pinned 00f47f6)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 00f47f6875749dec49bb782718dff1de28006856
+          path: UniXNU
+          submodules: false
+
+      - name: UniXNU submodules
+        working-directory: UniXNU
+        run: |
+          set -e
+          for p in $(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}'); do
+            [ "$p" = drivers/AppleKeyStoreState ] && continue
+            ok=0
+            for i in 1 2 3; do
+              if git submodule update --init --recursive -- "$p"; then ok=1; break; fi
+              echo "::warning::submodule $p attempt $i failed"; sleep 15
+            done
+            [ "$ok" = 1 ] || { echo "::error::submodule $p failed"; exit 1; }
+          done
+          if ! git submodule update --init --recursive -- drivers/AppleKeyStoreState; then
+            git -C drivers/AppleKeyStoreState fetch -q origin 58e5461ed3b751e4c91426b72d8686419abe9550 || true
+            git -C drivers/AppleKeyStoreState checkout -q --detach 58e5461ed3b751e4c91426b72d8686419abe9550
+            git update-index --cacheinfo 160000,58e5461ed3b751e4c91426b72d8686419abe9550,drivers/AppleKeyStoreState
+            echo "::warning::AppleKeyStoreState at 58e5461 instead of the unfetchable pin"
+          fi
+          git submodule status --recursive | head -40
+
+      - name: checkout Mu-Silicium (BootShim, Resources, Font.h)
+        uses: actions/checkout@v4
+        with:
+          repository: Project-Silicium/Mu-Silicium
+          ref: 147965d764700d020b3b76b025573d617592dabf
+          path: Mu-Silicium
+          sparse-checkout: |
+            Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib
+            BootShim
+            Resources
+
+      - name: PJA110 UEFI config (pja110.toml)
+        run: |
+          set -e
+          mkdir -p Mu-Silicium/Resources/Configs
+          cat > Mu-Silicium/Resources/Configs/pja110.toml <<'EOF'
+          [boot_shim]
+          requires_kernel_header = true
+          [uefi_fd]
+          base = 0xA7100000
+          size = 0x300000
+          [boot_image]
+          header_version = 4
+          base = 0x00000000
+          kernel_offset = 0x00008000
+          tags_offset = 0x01e00000
+          pagesize = 4096
+          append_dtb = true
+          requires_kernel_header = true
+          kernel_compression = "gzip"
+          ramdisk_compression = "uefi-chunks"
+          embed_ramdisk_in_kernel = true
+          EOF
+          test -f Mu-Silicium/BootShim/BootShim.S
+          test -f Mu-Silicium/Resources/Scripts/mkbootimg.py
+          test -f Mu-Silicium/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h
+          shasum -a 256 device/prebuilt/SILICIUM_UEFI.fd device/prebuilt/pja110.dtb
+
+      - name: select Xcode
+        run: |
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            X=$(ls -d /Applications/Xcode*.app/Contents/Developer 2>/dev/null | sort -V | tail -1)
+            [ -n "$X" ] || { ls -la /Applications; exit 1; }
+            echo "DEVELOPER_DIR=$X" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$X"
+            echo "::warning::Xcode_26.6 not present, using $X"
+          fi
+          ls -d /Applications/Xcode*.app || true
+          echo "Using DEVELOPER_DIR=$DEVELOPER_DIR"
+
+      - name: tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          HB=$(brew --prefix)
+          for i in 1 2 3; do
+            brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf unifdef xz && break
+            echo "::warning::brew install base tools failed (attempt $i)"; sleep 45
+          done
+          for i in 1 2 3; do
+            brew install blacktop/tap/ipsw && break
+            echo "::warning::brew install ipsw failed (attempt $i)"; sleep 30
+          done
+          export PATH="$HOME/.cargo/bin:$HB/opt/llvm/bin:$HB/opt/lld/bin:$HB/opt/bison/bin:$HB/bin:$PATH"
+          if ! command -v ipsw >/dev/null; then
+            dir="$RUNNER_TEMP/ipsw"; mkdir -p "$dir"
+            arch=$(uname -m)
+            asset=$(gh release view v3.1.743 -R blacktop/ipsw --json assets -q '.assets[].name' | grep -E "macOS" | grep "extras" | grep -E "${arch}" | head -1 || true)
+            if [ -z "$asset" ]; then
+              asset=$(gh release view v3.1.743 -R blacktop/ipsw --json assets -q '.assets[].name' | grep -E "macOS" | grep -E "${arch}" | head -1 || true)
+            fi
+            [ -n "$asset" ] || { echo "::error::no matching ipsw release asset for $arch"; exit 1; }
+            echo "Downloading $asset via gh release download"
+            gh release download v3.1.743 -R blacktop/ipsw -p "$asset" -D "$dir"
+            tar -xzf "$dir/$asset" -C "$dir"
+            echo "$dir" >> "$GITHUB_PATH"
+            export PATH="$dir:$PATH"
+          fi
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$HB/opt/llvm/bin"
+            echo "$HB/opt/lld/bin"
+            echo "$HB/opt/bison/bin"
+          } >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src || echo "::warning::rustup 1.98.0 install failed (non-fatal: gpu_addon=false)"
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy mtype ipsw; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -f "$HB/opt/llvm/bin/$t" ] || [ -f "$HB/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
+          done
+          [ -f Mu-Silicium/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h ] || { echo "missing Font.h"; ok=0; }
+          [ "$ok" = 1 ]
+          xcodebuild -version
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: driver checkouts
+        run: bash device/scripts/fetch-aston-drivers.sh device
+
+      - name: upstream Mesa patch
+        run: python3 device/scripts/fix-upstream-mesa-patch.py UniXNU
+
+      - name: iOS 27 profile and component patches
+        working-directory: UniXNU
+        run: |
+          for p in ../device/unixnu-patches/*.patch; do echo "apply $p"; git apply "$p"; done
+          for d in ../device/unixnu-patches/*/; do
+            [ -d "$d" ] || continue
+            c=$(basename "$d"); path=drivers/$c
+            [ -d "$path" ] || path=kits/$c
+            [ -d "$path" ] || { echo "no component checkout for $c"; exit 1; }
+            for p in "$d"*.patch; do
+              abs="$(cd "$(dirname "$p")" && pwd)/$(basename "$p")"
+              echo "apply $abs in $path"; git -C "$path" apply "$abs"
+            done
+          done
+          cp ../device/scripts/fileset-24A446-d94ap-symbols.json kits/XnuPrelink/fixtures/
+
+      - name: seed cache identity
+        id: seed-key
+        run: |
+          echo "key=xigua-ios27-data-$(printf '%s' 'd8d142c4b589513e' | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@v4
+        id: data-cache
+        with:
+          path: |
+            ${{ env.WORK }}/runtime/data.dbr
+            ${{ env.WORK }}/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}
+
+      - uses: actions/cache/restore@v4
+        id: os-dmg-cache
+        with:
+          path: |
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg.json
+            UniXNU/out/ipsw/24A446/043-69909-664.dmg.aea.json
+          key: xigua-os-dmg-24A446-043-69909-664-v1
+
+      - name: kernel, runtime Data seed and payload
+        working-directory: UniXNU
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: d8d142c4b589513e
+          UNIXNU_DEVICE: ${{ github.workspace }}/device
+          UNIXNU_UEFI: ${{ github.workspace }}/Mu-Silicium
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          UNIXNU_SEED_FIRST_BOOT_MIGRATION: "1"
+          INIT_DATA: "false"
+        run: |
+          set -o pipefail
+          trap 'df -h . || true' EXIT
+          ./unixnu defconfig xigua_ios27_defconfig -D ../device
+          ./unixnu fetch -D ../device
+          ./unixnu ipsw fetch -D ../device
+
+          ./unixnu tree -D ../device
+          python3 ../device/scripts/prepare-data-seed.py --unixnu . --device ../device
+
+          ZAP_DIR="../device/.cache/firmware/aston-gpu/qcom/sm8550/aston"
+          mkdir -p "$ZAP_DIR"
+          gh release download v3-firmware-cache -R litianzi123/xigua-v3-ci -p a740_zap.mbn -D "$ZAP_DIR" --clobber
+          python3 - <<'PYZAP'
+          import hashlib, pathlib
+          p = pathlib.Path("../device/.cache/firmware/aston-gpu/qcom/sm8550/aston/a740_zap.mbn")
+          b = p.read_bytes()
+          assert len(b) == 12088 and hashlib.sha256(b).hexdigest() == "113e5f816e71a1fd7ec7bee61a20022f2bda54e11b00c8181cfd6383e76fea80", "ZAP pin mismatch"
+          print("ZAP firmware verified:", p, len(b))
+          PYZAP
+
+          python3 - <<'PYKC'
+          import sys
+          sys.path.insert(0, "scripts")
+          from unixnu import cli, ipsw
+          from unixnu.config import Context
+          args = cli.parser().parse_args(["build", "kernel", "payload", "-D", "../device"])
+          ctx = Context(args)
+          kc = ipsw.kernelcache(ctx, ipsw.Ipsw(ctx))
+          print("kernelcache.decompressed ready:", kc)
+          PYKC
+
+          NCPU=$(sysctl -n hw.ncpu)
+          HA=X64
+          [ "$(uname -m)" = "arm64" ] && HA=AARCH64
+          build_tc() {
+            local src="$1" edk
+            edk=$(cd "$src/../../.." && pwd)
+            make -C "$src" -f GNUmakefile -j"$NCPU" \
+              PYTHON_COMMAND=python3 CC=clang CXX=clang++ \
+              EDK2_PATH="$edk" HOST_ARCH="$HA" EXTRA_OPTFLAGS="-Wno-error" \
+              TianoCompress
+          }
+          SRC=$(find "$GITHUB_WORKSPACE" -type d -path "*/BaseTools/Source/C" 2>/dev/null | head -1 || true)
+          if [ -z "$SRC" ] || ! build_tc "$SRC"; then
+            echo "Cloning mu_basecore to build TianoCompress"
+            rm -rf "$RUNNER_TEMP/mu_basecore"
+            git clone --depth 1 https://github.com/microsoft/mu_basecore.git "$RUNNER_TEMP/mu_basecore"
+            SRC="$RUNNER_TEMP/mu_basecore/BaseTools/Source/C"
+            build_tc "$SRC"
+          fi
+          TC_BIN="$SRC/bin/TianoCompress"
+          if [ ! -x "$TC_BIN" ]; then
+            TC_BIN=$(find "$(dirname "$SRC")" -name TianoCompress -type f -perm -u+x 2>/dev/null | head -1 || true)
+          fi
+          [ -n "$TC_BIN" ] && [ -f "$TC_BIN" ] || { echo "::error::TianoCompress binary not found after build"; exit 1; }
+          HB=$(brew --prefix)
+          sudo mkdir -p /usr/local/bin "$HB/bin"
+          sudo cp "$TC_BIN" /usr/local/bin/TianoCompress
+          sudo chmod 755 /usr/local/bin/TianoCompress
+          sudo cp "$TC_BIN" "$HB/bin/TianoCompress"
+          sudo chmod 755 "$HB/bin/TianoCompress"
+          hash -r
+          echo "TianoCompress: $(command -v TianoCompress)"
+
+          DATA_SEED="$GITHUB_WORKSPACE/UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27/runtime/data.dbr"
+          args=()
+          if [ "$INIT_DATA" = "true" ] || [ ! -f "$DATA_SEED" ]; then args+=(--init-data); fi
+          ./unixnu build kernel payload -D ../device --uefi ../Mu-Silicium "${args[@]}" 2>&1 | tee ../ci-build.log
+
+      - name: pack and verify boot images (v3 full + menufw)
+        run: |
+          set -e
+          export PATH="$(brew --prefix)/bin:$(brew --prefix)/opt/llvm/bin:$PATH"
+          mkdir -p out
+          PAYLOAD_IMG="$GITHUB_WORKSPACE/UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27/payload/payload.img"
+          ls -lh "$PAYLOAD_IMG"
+          command -v TianoCompress
+          command -v llvm-objcopy
+          python3 "$GITHUB_WORKSPACE/device/scripts/pack-xigua-boot.py" \
+            --unixnu "$GITHUB_WORKSPACE/UniXNU" \
+            --uefi "$GITHUB_WORKSPACE/Mu-Silicium" \
+            --device "$GITHUB_WORKSPACE/device" \
+            --payload "$PAYLOAD_IMG" \
+            --out "$GITHUB_WORKSPACE/out"
+
+      - name: verify new boot arguments in payload.json
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path("UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27/payload/payload.json")
+          d = json.loads(p.read_text())
+          text = json.dumps(d)
+          assert "-apfs_shared_datavolume" in text, "missing -apfs_shared_datavolume in payload.json"
+          assert "sheng-touch=4" in text, "missing sheng-touch=4 in payload.json"
+          print("kernel_args verified in payload.json:")
+          print(d.get("kernel_args", text[:2000]))
+          PY
+          shasum -a 256 out/xigua-v3-boot.img out/xigua-v3-menufw.img
+
+      - uses: actions/cache/save@v4
+        if: always() && steps.data-cache.outputs.cache-hit != 'true' && hashFiles('UniXNU/out/xigua/ios-27.0.1-24A446/xigua_ios27/runtime/data.dbr') != ''
+        with:
+          path: |
+            ${{ env.WORK }}/runtime/data.dbr
+            ${{ env.WORK }}/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}
+
+      - name: upload xigua-v3-images-v2
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xigua-v3-images-v2
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            out/xigua-v3-boot.img
+            out/xigua-v3-boot.json
+            out/xigua-v3-menufw.img
+            out/xigua-v3-menufw.json
+            out/SHA256SUMS.txt
+            ${{ env.WORK }}/payload/payload.json
+
+      - name: upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-build-failure-logs
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            ci-build.log
+            ${{ env.WORK }}/logs/*.log
