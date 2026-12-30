@@ -75,9 +75,9 @@ def parse_tbd(path):
     symbols = set()
     reexports = set()
     _objc_prefix = {
-        'objc-classes': '_OBJC_CLASS_$_',
         'objc-eh-types': '_OBJC_EHTYPE_$_',
         'objc-ivars': '_OBJC_IVAR_$_',
+        'objc-protocols': '_OBJC_PROTOCOL_$_',
     }
 
     def collect_libs(node):
@@ -111,6 +111,11 @@ def parse_tbd(path):
                             symbols.add(s)
                         elif isinstance(s, dict) and 'name' in s:
                             symbols.add(str(s['name']))
+                elif kl == 'objc-classes' and isinstance(v, list):
+                    for s in v:
+                        if isinstance(s, str) and s:
+                            symbols.add('_OBJC_CLASS_$_' + s)
+                            symbols.add('_OBJC_METACLASS_$_' + s)
                 elif kl in _objc_prefix and isinstance(v, list):
                     pref = _objc_prefix[kl]
                     for s in v:
@@ -222,6 +227,7 @@ typedef struct _xpc_type_s *xpc_type_t;
 typedef void (^xpc_handler_t)(xpc_object_t object);
 extern const struct _xpc_type_s _xpc_type_dictionary;
 extern const struct _xpc_type_s _xpc_type_connection;
+extern const struct _xpc_type_s _xpc_type_endpoint;
 extern const struct _xpc_type_s _xpc_type_string;
 extern const struct _xpc_type_s _xpc_type_array;
 extern const struct _xpc_type_s _xpc_type_int64;
@@ -231,6 +237,7 @@ extern const struct _xpc_type_s _xpc_type_double;
 extern const struct _xpc_type_s _xpc_type_error;
 #define XPC_TYPE_DICTIONARY   (&_xpc_type_dictionary)
 #define XPC_TYPE_CONNECTION   (&_xpc_type_connection)
+#define XPC_TYPE_ENDPOINT     (&_xpc_type_endpoint)
 #define XPC_TYPE_STRING       (&_xpc_type_string)
 #define XPC_TYPE_ARRAY        (&_xpc_type_array)
 #define XPC_TYPE_INT64        (&_xpc_type_int64)
@@ -244,15 +251,21 @@ extern const struct _xpc_type_s _xpc_type_error;
 #define XPC_ERROR_CONNECTION_INVALID ((xpc_object_t)6)
 #define XPC_ERROR_CONNECTION_INVALIDATED ((xpc_object_t)7)
 extern xpc_type_t xpc_get_type(xpc_object_t object);
+extern xpc_object_t xpc_dictionary_create(const char * const *keys, const xpc_object_t *values, size_t count);
 extern xpc_object_t xpc_dictionary_create_reply(xpc_object_t original);
 extern const char *xpc_dictionary_get_string(xpc_object_t xdict, const char *key);
 extern xpc_object_t xpc_dictionary_get_value(xpc_object_t xdict, const char *key);
+extern int64_t xpc_dictionary_get_int64(xpc_object_t xdict, const char *key);
+extern uint64_t xpc_dictionary_get_uint64(xpc_object_t xdict, const char *key);
 extern void xpc_dictionary_set_int64(xpc_object_t xdict, const char *key, int64_t value);
 extern void xpc_dictionary_set_uint64(xpc_object_t xdict, const char *key, uint64_t value);
 extern void xpc_dictionary_set_bool(xpc_object_t xdict, const char *key, bool value);
 extern void xpc_dictionary_set_string(xpc_object_t xdict, const char *key, const char *string);
+extern void xpc_dictionary_set_value(xpc_object_t xdict, const char *key, xpc_object_t value);
 extern xpc_connection_t xpc_dictionary_get_remote_connection(xpc_object_t xdict);
 extern void xpc_connection_send_message(xpc_connection_t connection, xpc_object_t message);
+extern void xpc_connection_send_message_with_reply(xpc_connection_t connection, xpc_object_t message, dispatch_queue_t replyq, xpc_handler_t handler);
+extern xpc_object_t xpc_connection_send_message_with_reply_sync(xpc_connection_t connection, xpc_object_t message);
 extern xpc_connection_t xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq, uint64_t flags);
 extern xpc_connection_t xpc_connection_create(const char *name, dispatch_queue_t targetq);
 extern xpc_endpoint_t xpc_endpoint_create(xpc_connection_t connection);
@@ -260,6 +273,8 @@ extern xpc_connection_t xpc_connection_create_from_endpoint(xpc_endpoint_t endpo
 extern void xpc_connection_set_target_queue(xpc_connection_t connection, dispatch_queue_t targetq);
 extern void xpc_connection_set_event_handler(xpc_connection_t connection, xpc_handler_t handler);
 extern void xpc_connection_resume(xpc_connection_t connection);
+extern void xpc_connection_suspend(xpc_connection_t connection);
+extern void xpc_connection_activate(xpc_connection_t connection);
 extern void xpc_connection_cancel(xpc_connection_t connection);
 extern void xpc_release(xpc_object_t object);
 extern xpc_object_t xpc_retain(xpc_object_t object);
@@ -276,8 +291,7 @@ def install_extra_headers(dst):
     xpc_dir = inc / 'xpc'
     xpc_dir.mkdir(parents=True, exist_ok=True)
     xpc_h = xpc_dir / 'xpc.h'
-    if not xpc_h.exists():
-        xpc_h.write_text(XPC_HEADER)
+    xpc_h.write_text(XPC_HEADER)
 
 
 def main():
@@ -285,7 +299,7 @@ def main():
     dst = Path(sys.argv[2]).resolve()
     work = Path(os.environ.get('RUNNER_TEMP', '/tmp')) / 'sdk-stub-work'
     work.mkdir(parents=True, exist_ok=True)
-    backup = dst.parent / 'tbd-backup'
+    backup = work.parent / 'tbd-backup'
     if dst.exists() and (dst / 'usr/lib/libSystem.dylib').is_file():
         print(f'SDK already converted: {dst}')
     else:
