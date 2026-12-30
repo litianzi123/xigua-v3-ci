@@ -284,6 +284,14 @@ def run_clang(argv, plusplus=False):
     head = prefix
     bflags = [f'-B{SELF_DIR}', f'-B{CLT / "bin"}', f'--ld-path={LD}']
     tail_extra = [f'-L{SDK / "usr/lib"}', '-Wl,-adhoc_codesign'] if is_link else []
+    if is_link:
+        cxx_link = plusplus or any(
+            a.endswith(('.mm', '.cpp', '.cc', '.cxx')) for a in new_args)
+        objc_link = any(a.endswith(('.m', '.mm')) for a in new_args)
+        if cxx_link:
+            tail_extra += ['-lc++', '-lc++abi']
+        if objc_link:
+            tail_extra += ['-lobjc']
     full = head + bflags + new_args + tail_extra
     # Also ensure SDK usr/lib is searched before system paths for libs (append duplicate -L is harmless)
     full = full + ([f'-L{SDK / "usr/lib"}'] if is_link else [])
