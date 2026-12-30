@@ -124,6 +124,14 @@ def main():
     compile_from_record(cxx_rec, DEVICE / 'package/ModemProbe.cpp', o_modem, extra=bb_inc, is_cpp=True)
     objs.append(o_modem)
 
+    # Stub fuxi_audio_voice_callbacks (defined in AudioProbe.cpp which is not linked in v4).
+    # ModemProbe guards both the function pointer and returned pointer, so returning nullptr is safe.
+    stub_cpp = bb_out / 'v4_voice_stub.cpp'
+    stub_cpp.write_text('struct qcom_sdx70_voice_callbacks;\nextern "C" const struct qcom_sdx70_voice_callbacks *fuxi_audio_voice_callbacks(void) { return nullptr; }\n')
+    o_stub = bb_out / 'v4_voice_stub.o'
+    compile_from_record(cxx_rec, stub_cpp, o_stub, extra=bb_inc, is_cpp=True)
+    objs.append(o_stub)
+
     for rel, oname in [
         ('transport/QcomQrtr.c', 'sdx70_QcomQrtr.o'),
         ('transport/QcomRmtfs.c', 'sdx70_QcomRmtfs.o'),
