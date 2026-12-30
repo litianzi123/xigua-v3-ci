@@ -191,6 +191,76 @@ def compile_stub_dylib(install_name, symbols, out_dylib, work, seed=''):
     run([LD] + link_args)
 
 
+XPC_HEADER = r'''#ifndef __XPC_XPC_H__
+#define __XPC_XPC_H__
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <dispatch/dispatch.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef void *xpc_object_t;
+typedef xpc_object_t xpc_connection_t;
+typedef struct _xpc_type_s *xpc_type_t;
+typedef void (^xpc_handler_t)(xpc_object_t object);
+extern const struct _xpc_type_s _xpc_type_dictionary;
+extern const struct _xpc_type_s _xpc_type_connection;
+extern const struct _xpc_type_s _xpc_type_string;
+extern const struct _xpc_type_s _xpc_type_array;
+extern const struct _xpc_type_s _xpc_type_int64;
+extern const struct _xpc_type_s _xpc_type_bool;
+extern const struct _xpc_type_s _xpc_type_uint64;
+extern const struct _xpc_type_s _xpc_type_double;
+extern const struct _xpc_type_s _xpc_type_error;
+#define XPC_TYPE_DICTIONARY   (&_xpc_type_dictionary)
+#define XPC_TYPE_CONNECTION   (&_xpc_type_connection)
+#define XPC_TYPE_STRING       (&_xpc_type_string)
+#define XPC_TYPE_ARRAY        (&_xpc_type_array)
+#define XPC_TYPE_INT64        (&_xpc_type_int64)
+#define XPC_TYPE_BOOL         (&_xpc_type_bool)
+#define XPC_TYPE_UINT64       (&_xpc_type_uint64)
+#define XPC_TYPE_DOUBLE       (&_xpc_type_double)
+#define XPC_TYPE_ERROR        (&_xpc_type_error)
+#define XPC_CONNECTION_MACH_SERVICE_LISTENER (1ULL << 0)
+#define XPC_CONNECTION_MACH_SERVICE_PER_USER (1ULL << 1)
+#define XPC_ERROR_CONNECTION_INTERRUPTED ((xpc_object_t)5)
+#define XPC_ERROR_CONNECTION_INVALID ((xpc_object_t)6)
+#define XPC_ERROR_CONNECTION_INVALIDATED ((xpc_object_t)7)
+extern xpc_type_t xpc_get_type(xpc_object_t object);
+extern xpc_object_t xpc_dictionary_create_reply(xpc_object_t original);
+extern const char *xpc_dictionary_get_string(xpc_object_t xdict, const char *key);
+extern xpc_object_t xpc_dictionary_get_value(xpc_object_t xdict, const char *key);
+extern void xpc_dictionary_set_int64(xpc_object_t xdict, const char *key, int64_t value);
+extern void xpc_dictionary_set_uint64(xpc_object_t xdict, const char *key, uint64_t value);
+extern void xpc_dictionary_set_bool(xpc_object_t xdict, const char *key, bool value);
+extern void xpc_dictionary_set_string(xpc_object_t xdict, const char *key, const char *string);
+extern xpc_connection_t xpc_dictionary_get_remote_connection(xpc_object_t xdict);
+extern void xpc_connection_send_message(xpc_connection_t connection, xpc_object_t message);
+extern xpc_connection_t xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq, uint64_t flags);
+extern void xpc_connection_set_target_queue(xpc_connection_t connection, dispatch_queue_t targetq);
+extern void xpc_connection_set_event_handler(xpc_connection_t connection, xpc_handler_t handler);
+extern void xpc_connection_resume(xpc_connection_t connection);
+extern void xpc_connection_cancel(xpc_connection_t connection);
+extern void xpc_release(xpc_object_t object);
+extern xpc_object_t xpc_retain(xpc_object_t object);
+#ifdef __cplusplus
+}
+#endif
+#endif
+'''
+
+
+def install_extra_headers(dst):
+    """Theos SDK omits a few headers (e.g. xpc/xpc.h); provide minimal declarations."""
+    inc = dst / 'usr/include'
+    xpc_dir = inc / 'xpc'
+    xpc_dir.mkdir(parents=True, exist_ok=True)
+    xpc_h = xpc_dir / 'xpc.h'
+    if not xpc_h.exists():
+        xpc_h.write_text(XPC_HEADER)
+
+
 def main():
     src = Path(sys.argv[1]).resolve()
     dst = Path(sys.argv[2]).resolve()
@@ -307,6 +377,8 @@ def main():
             bpath.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(tbd), str(bpath))
         print(f'Converted {converted} stub dylibs', flush=True)
+
+    install_extra_headers(dst)
 
     # Aliases commonly sought by -l flags
     usr_lib = dst / 'usr/lib'
