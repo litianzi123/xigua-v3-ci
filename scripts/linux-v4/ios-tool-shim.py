@@ -283,7 +283,7 @@ def run_clang(argv, plusplus=False):
     # Rebuild cleanly: target/sysroot, then -B/-fuse-ld, then remaining args, then extra lib paths.
     head = prefix
     bflags = [f'-B{SELF_DIR}', f'-B{CLT / "bin"}', f'-fuse-ld={LD}']
-    tail_extra = [f'-L{SDK / "usr/lib"}'] if is_link else []
+    tail_extra = [f'-L{SDK / "usr/lib"}', '-Wl,-adhoc_codesign'] if is_link else []
     full = head + bflags + new_args + tail_extra
     # Also ensure SDK usr/lib is searched before system paths for libs (append duplicate -L is harmless)
     full = full + ([f'-L{SDK / "usr/lib"}'] if is_link else [])
