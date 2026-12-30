@@ -149,8 +149,10 @@ def main():
     shutil.rmtree(iig_stage, ignore_errors=True)
     (iig_stage / 'DriverKit').mkdir(parents=True)
     (iig_stage / 'HIDDriverKit').mkdir(parents=True)
-    for path in sorted((sdk / 'System/Library/Frameworks/DriverKit.framework/Headers').glob('*.iig')):
-        shutil.copyfile(path, iig_stage / 'DriverKit' / path.name)
+    shutil.copyfile(hid / 'IOHIDFamily/IOHIDDeviceTypes.h', iig_stage / 'HIDDriverKit/IOHIDDeviceTypes.h')
+    for path in sorted((sdk / 'System/Library/Frameworks/DriverKit.framework/Headers').iterdir()):
+        if path.suffix in ('.iig', '.h'):
+            shutil.copyfile(path, iig_stage / 'DriverKit' / path.name)
     iig_generated = out / 'hiddriverkit-generated'
     iig_generated.mkdir(exist_ok=True)
     for name in ('IOHIDDevice', 'IOHIDEventService', 'IOHIDInterface'):
