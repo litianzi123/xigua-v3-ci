@@ -1,17 +1,16 @@
 name: runner-probe
 on:
-  workflow_dispatch:
-concurrency:
-  group: runner-probe
-  cancel-in-progress: true
+  push:
+    branches: [v4-fullstack]
+    paths: ['.github/workflows/runner-probe.yml']
 jobs:
   probe:
     strategy:
       fail-fast: false
       matrix:
-        label: ["xcode-27", "macos-26-xlarge", "macos-15-xlarge", "macos-26"]
+        label: ["xcode-27", "macos-26-xlarge", "macos-15-xlarge", "macos-26", "macos-15"]
     runs-on: ${{ matrix.label }}
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
       - name: ping
         run: echo "GOT_RUNNER on ${{ matrix.label }}" && uname -m && ls -d /Applications/Xcode*.app || true
