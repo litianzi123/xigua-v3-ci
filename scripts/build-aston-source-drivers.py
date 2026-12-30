@@ -130,6 +130,42 @@ def main():
     # XNU's own headers retain precedence. The SDK supplies generated HIDDriverKit
     # declarations missing from the source checkout; used inputs are hashed below.
     includes = ['-I', str(include), '-idirafter', str(sdk_kernel)]
+    # IOHIDTypes.h includes <IOKit/graphics/IOGraphicsTypes.h> from the IOKit user-space
+    # framework. A macOS SDK provides it through the sysroot; the Linux fakeroot and the
+    # Theos stub SDK do not, so fall back to the vendored Apple open-source IOGraphics
+    # header when present (Linux hosts only).
+    for shim_headers in (Path(__file__).resolve().parent / 'linux-v4/headers',
+                         device / 'scripts/linux-v4/headers'):
+        if shim_headers.is_dir():
+            includes += ['-I', str(shim_headers)]
+            break
+    # macOS SDKs ship the DriverKit-generated HIDDriverKit headers that the IOHIDFamily
+    # kernel headers include (<HIDDriverKit/IOHIDDevice.h>). A Linux host has none, so
+    # regenerate them from the pinned HIDDriverKit IIG definitions with the toolchain iig.
+    hid_driverkit = include / 'HIDDriverKit'
+    hid_driverkit.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(hid / 'IOHIDFamily/IOHIDDeviceTypes.h', hid_driverkit / 'IOHIDDeviceTypes.h')
+    iig_stage = out / 'hiddriverkit-iig'
+    shutil.rmtree(iig_stage, ignore_errors=True)
+    (iig_stage / 'DriverKit').mkdir(parents=True)
+    (iig_stage / 'HIDDriverKit').mkdir(parents=True)
+    for path in sorted((sdk / 'System/Library/Frameworks/DriverKit.framework/Headers').glob('*.iig')):
+        shutil.copyfile(path, iig_stage / 'DriverKit' / path.name)
+    iig_generated = out / 'hiddriverkit-generated'
+    iig_generated.mkdir(exist_ok=True)
+    for name in ('IOHIDDevice', 'IOHIDEventService', 'IOHIDInterface'):
+        shutil.copyfile(hid / 'HIDDriverKit' / (name + '.iig'), iig_stage / 'HIDDriverKit' / (name + '.iig'))
+        generate = ['xcrun', 'iig', '--def', str(iig_stage / 'HIDDriverKit' / (name + '.iig')),
+                    '--header', str(hid_driverkit / (name + '.h')),
+                    '--impl', str(iig_generated / (name + '.iig.cpp')),
+                    '--framework-name', 'HIDDriverKit',
+                    '--', '-x', 'c++', '-std=gnu++17', '-fno-exceptions', '-fno-rtti',
+                    '-D__IIG=1', '-DPLATFORM_DriverKit=1', '-isysroot', str(sdk),
+                    '-I', str(iig_stage), '-I', str(sdk_kernel),
+                    '-I', str(tree / '.cache/xnu-work/osfmk')]
+        result = subprocess.run(generate, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if result.returncode:
+            raise SystemExit(f'HIDDriverKit IIG generation failed for {name}:\n{result.stdout}')
     extra = ['-I', str(tree / '.cache/xnu-work/osfmk')]
     components = {
         'ShengUfs': [(device / 'drivers/ShengUfs/NativeUfs.cpp', [
