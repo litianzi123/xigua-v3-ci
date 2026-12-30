@@ -393,6 +393,13 @@ jobs:
           ./unixnu defconfig xigua_ios27_defconfig -D ../device
           ./unixnu fetch -D ../device
           ./unixnu tree -D ../device
+          if [ -f ../device/scripts/linux-v4/fix-kernel-targets.py ]; then
+            python3 ../device/scripts/linux-v4/fix-kernel-targets.py \
+              --unixnu "$GITHUB_WORKSPACE/UniXNU" \
+              --tree "$GITHUB_WORKSPACE/${{ env.WORK }}/tree" \
+              --device "$GITHUB_WORKSPACE/device" \
+              --arch arm64e --ios-version 27.0
+          fi
           cp ../device/scripts/build-xigua-v4-runtime-linux.py "$GITHUB_WORKSPACE/${{ env.WORK }}/tree/scripts/build-xigua-v4-runtime.py"
 
           python3 ../device/scripts/prepare-data-seed.py --unixnu . --device "$GITHUB_WORKSPACE/device"

@@ -401,37 +401,12 @@ jobs:
           # Ensure assembled tree also has our Linux runtime script and Linux kernel build deps
           cp ../device/scripts/build-xigua-v4-runtime-linux.py "$GITHUB_WORKSPACE/${{ env.WORK }}/tree/scripts/build-xigua-v4-runtime.py"
 
-          # Strip stale -target / version-min flags from replayed compile records in build-arm-driver.py
-          # and pin a single -target matching ARCH and UNIXNU_IOS_VERSION, so -Werror overriding-option and
-          # check_object deployment checks both pass.
-          python3 - "$GITHUB_WORKSPACE/${{ env.WORK }}/tree/scripts/build-arm-driver.py" <<'PYDRV'
-          import sys
-          from pathlib import Path
-          p = Path(sys.argv[1])
-          t = p.read_text()
-          old_loop = """while index < len(arguments):
-              value = arguments[index]
-              if value == record['file']:"""
-          new_loop = """while index < len(arguments):
-              value = arguments[index]
-              if value in ('-target', '--target'):
-                  index += 2
-                  continue
-              if value.startswith(('-target=', '--target=', '-mios-version-min', '-miphoneos-version-min', '-mmacosx-version-min')):
-                  index += 1
-                  continue
-              if value == record['file']:"""
-          if old_loop in t and "'-target', TRIPLE" not in t:
-              t = t.replace(old_loop, new_loop, 1)
-              old_ext = "command.extend(['-Wall', '-Wextra',"
-              new_ext = "command.extend(['-target', TRIPLE, '-Wall', '-Wextra',"
-              assert old_ext in t
-              t = t.replace(old_ext, new_ext, 1)
-              p.write_text(t)
-              print('patched build-arm-driver.py target normalization')
-          else:
-              print('build-arm-driver.py already patched or pattern mismatch')
-          PYDRV
+          # Normalize kernel target/deployment across linux_env, CLT clang wrapper, replay scripts and records.
+          python3 ../device/scripts/linux-v4/fix-kernel-targets.py \
+            --unixnu "$GITHUB_WORKSPACE/UniXNU" \
+            --tree "$GITHUB_WORKSPACE/${{ env.WORK }}/tree" \
+            --device "$GITHUB_WORKSPACE/device" \
+            --arch arm64e --ios-version 27.0
           cp ../device/scripts/build-xigua-v4-runtime-linux.py scripts/build-xigua-v4-runtime.py
           # Ensure device board.toml runtime tool points to the script in tree
           python3 ../device/scripts/prepare-data-seed.py --unixnu . --device ../device
