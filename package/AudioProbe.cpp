@@ -597,6 +597,16 @@ bool dspReady() {
     return false;
 }
 
+// floor((hi * 2^64 + lo) / d) without 128-bit division: XNU has no __udivti3 (NativeIOA2Core.c does the same). Requires hi < d.
+uint64_t div128by64(uint64_t hi, uint64_t lo, uint64_t d) {
+    uint64_t q = 0, r = hi;
+    for (int i = 63; i >= 0; --i) {
+        const uint64_t carry = r >> 63;
+        r = (r << 1) | ((lo >> i) & 1u);
+        if (carry || r >= d) {r -= d; q |= 1ULL << i;}
+    }
+    return q;
+}
 bool setupShared() {
     const IOOptionBits shared = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
     gAudio.control = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared, 4096, 4096), OSNoRetain);
@@ -616,9 +626,11 @@ bool setupShared() {
     ShengAudioControl *c = gAudio.ctl;
     c->rate = kRate; c->out_channels = SHENG_AUDIO_OUT_CHANNELS; c->in_channels = SHENG_AUDIO_IN_CHANNELS;
     c->period_frames = kPeriodFrames; c->ring_frames = kRingFrames; c->lead_frames = kLeadFrames;
-    // 128-bit: with the 19.2 MHz timer (timebase 625/12) 1e9 * 12 << 32 overflows 64 bits, which made the shared timeline run 3.5 times
-    // too fast for the plug-in and the audio server (113.7 ticks per frame instead of 400): choppy playback and capture until i535.
-    c->ticks_per_frame_q32 = (uint64_t)(((__uint128_t)1000000000ULL * tb.denom << 32) / ((uint64_t)kRate * tb.numer));
+    // 128-bit math without a 128-bit division helper (XNU has no __udivti3): with the 19.2 MHz timer (timebase 625/12) 1e9 * 12 << 32
+    // overflows 64 bits, which made the shared timeline run 3.5 times too fast for the plug-in and the audio server (113.7 ticks per
+    // frame instead of 400): choppy playback and capture until i535.
+    const uint64_t ticksNum = 1000000000ULL * tb.denom;
+    c->ticks_per_frame_q32 = div128by64(ticksNum >> 32, ticksNum << 32, (uint64_t)kRate * tb.numer);
     c->out_anchor_host = mach_absolute_time();
     c->in_anchor_host = c->out_anchor_host;
     c->version = SHENG_AUDIO_VERSION;
@@ -643,7 +655,10 @@ void notePeak(const int16_t *p, uint32_t count, unsigned shift) {
 // The frame of the shared timeline that plays now.
 uint64_t framesNow() {
     const uint64_t now = mach_absolute_time(), anchor = gAudio.ctl->out_anchor_host;
-    return now > anchor ? (uint64_t)(((__uint128_t)(now - anchor) << 32) / gAudio.ctl->ticks_per_frame_q32) : 0;
+    const uint64_t ticks = gAudio.ctl->ticks_per_frame_q32;
+    if (now <= anchor || !ticks) return 0;
+    const uint64_t delta = now - anchor;
+    return div128by64(delta >> 32, delta << 32, ticks);
 }
 
 // [audio-sync]: playback resyncs, the least and most drift of playback from its steady lead (frames), capture resyncs.
