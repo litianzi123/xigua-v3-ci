@@ -396,7 +396,7 @@ jobs:
           # Put Linux runtime script in place BEFORE tree assemble and prepare-data-seed
           cp ../device/scripts/build-xigua-v4-runtime-linux.py ../device/scripts/build-xigua-v4-runtime.py
           cp ../device/scripts/build-xigua-v4-runtime-linux.py scripts/build-xigua-v4-runtime.py
-          cp "$GITHUB_WORKSPACE/scripts/patch-xnu-entry-probe.py" scripts/patch-xnu-entry-probe.py
+          cp "$GITHUB_WORKSPACE/device/scripts/patch-xnu-entry-probe.py" scripts/patch-xnu-entry-probe.py
           sudo ln -sf /usr/lib/llvm-18/bin/ld.lld /usr/local/bin/ld.lld
 
           ./unixnu defconfig xigua_ios27_defconfig -D ../device
@@ -405,7 +405,7 @@ jobs:
 
           # Ensure assembled tree also has our Linux runtime script and Linux kernel build deps
           cp ../device/scripts/build-xigua-v4-runtime-linux.py "$GITHUB_WORKSPACE/${{ env.WORK }}/tree/scripts/build-xigua-v4-runtime.py"
-          cp "$GITHUB_WORKSPACE/scripts/patch-xnu-entry-probe.py" "$GITHUB_WORKSPACE/${{ env.WORK }}/tree/scripts/patch-xnu-entry-probe.py"
+          cp "$GITHUB_WORKSPACE/device/scripts/patch-xnu-entry-probe.py" "$GITHUB_WORKSPACE/${{ env.WORK }}/tree/scripts/patch-xnu-entry-probe.py"
 
           # Normalize kernel target/deployment across linux_env, CLT clang wrapper, replay scripts and records.
           python3 ../device/scripts/linux-v4/fix-kernel-targets.py \
