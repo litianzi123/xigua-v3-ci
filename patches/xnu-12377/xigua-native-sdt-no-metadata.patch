@@ -1,0 +1,14 @@
+diff --git a/osfmk/mach/machine/sdt.h b/osfmk/mach/machine/sdt.h
+index 164e8f3..2085f50 100644
+--- a/osfmk/mach/machine/sdt.h
++++ b/osfmk/mach/machine/sdt.h
+@@ -32,7 +32,8 @@
+ 
+ #ifdef KERNEL
+ 
+-#if CONFIG_DTRACE
++/* xigua: native kernel keeps DTrace probe sites as no-ops so __sdt sections do not consume __DATA_CONST */
++#if 0 && CONFIG_DTRACE
+ 
+ /*
+  * Include arch specific macro definitions for SDT probes.
