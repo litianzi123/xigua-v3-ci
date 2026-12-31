@@ -38,6 +38,51 @@ def reusable(final, record, inputs):
         return False
 
 
+def prepare_linux_reference_source(source):
+    """Apply the Linux-host source rewrites to the private reference snapshot copy.
+
+    The reference build runs before the native Linux kernel build in some profiles, so
+    .cache/xnu-work may still hold Apple-only source spellings when the snapshot is copied.
+    """
+    isa = source / 'osfmk/arm64/corecrypto/arm64_isa_compatibility.h'
+    if isa.is_file():
+        text = isa.read_text()
+        apple = '#if defined(__clang__) && ((defined(__apple_build_version__) && __apple_build_version__ > 5010000))\n'
+        any_clang = '#if defined(__clang__) && (!defined(__apple_build_version__) || __apple_build_version__ > 5010000)\n'
+        if apple in text:
+            isa.write_text(text.replace(apple, any_clang))
+    script = source / 'bsd/kern/makesyscalls.sh'
+    if script.is_file():
+        text = script.read_text()
+        old = r'\(sy_call_t *\)'
+        if old in text:
+            script.write_text(text.replace(old, '(sy_call_t *)'))
+    tool = source / 'SETUP/kextsymboltool/kextsymboltool.c'
+    if tool.is_file():
+        text = tool.read_text()
+        seek_old = ('\tif (offset != lseek(fd, offset, SEEK_SET)) {\n'
+                    '\t\terr = kErrorDiskFull;\n'
+                    '\t} else {\n'
+                    '\t\terr = kErrorNone;\n'
+                    '\t}\n')
+        seek_new = ('\tif (offset != lseek(fd, offset, SEEK_SET)) {\n'
+                    '\t\tstruct stat st;\n'
+                    '\t\t/* Linux lseek() returns 0 on character devices such as the\n'
+                    '\t\t * /dev/null that check_all_exports writes to; not an error. */\n'
+                    '\t\tif (0 == fstat(fd, &st) && S_ISCHR(st.st_mode)) {\n'
+                    '\t\t\treturn kErrorNone;\n'
+                    '\t\t}\n'
+                    '\t\terr = kErrorDiskFull;\n'
+                    '\t} else {\n'
+                    '\t\terr = kErrorNone;\n'
+                    '\t}\n')
+        if 'S_ISCHR' not in text and text.count(seek_old) == 1:
+            text = text.replace(seek_old, seek_new)
+            if '#include <sys/stat.h>' not in text:
+                text = text.replace('#include <sys/types.h>', '#include <sys/types.h>\n#include <sys/stat.h>', 1)
+            tool.write_text(text)
+
+
 def linked_objects(directory, lto):
     if lto:
         # XNU splits the final link into non-LTO objects and the code generated
@@ -101,9 +146,12 @@ def main():
         misplaced = '\n\tboot_progress_user_breakpoint(state, esr);\n#if __has_feature(ptrauth_calls)'
         if misplaced in text:
             sleh.write_text(text.replace(misplaced, '\n#if __has_feature(ptrauth_calls)', 1))
+        prepare_linux_reference_source(source)
         manifest = {str(p.relative_to(source)): hashlib.sha256(p.read_bytes()).hexdigest()
                     for p in source.rglob('*') if p.is_file()}
         (output/'source-sha256.json').write_text(json.dumps(manifest,indent=2)+'\n')
+    else:
+        prepare_linux_reference_source(source)
     env = dict(os.environ, KERNEL_SDKROOT=str(sdk),
                XNU_AVAILABILITY_PL=str(sdk/'usr/local/libexec/availability.pl'))
     flags = '-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_NATIVE_PAN=1 -DXNU_SOURCE_CORECRYPTO14=1 -DXNU_BOOT_PROGRESS=0'
