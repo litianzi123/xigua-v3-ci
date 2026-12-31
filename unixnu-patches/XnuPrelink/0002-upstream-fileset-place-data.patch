@@ -1,0 +1,328 @@
+diff --git a/fileset_layout.py b/fileset_layout.py
+index 7bad539..0187dd6 100644
+--- a/fileset_layout.py
++++ b/fileset_layout.py
+@@ -5,9 +5,9 @@ Section zero denotes the Mach-O header; other ordinals follow load-command order
+ """
+ from collections import Counter
+ import struct
+-import sys
+ 
+ PAGE = 0x4000
++VALID_PAGE_SIZES = (0x1000, 0x4000)
+ MASK64 = (1 << 64) - 1
+ 
+ 
+@@ -15,6 +15,34 @@ def align(value, alignment=PAGE):
+     return (value + alignment - 1) & -alignment
+ 
+ 
++def detect_page_size(cache=None, native=None):
++    """Infer target kernel page size (0x4000 or 0x1000) from Mach-O fixups or segment alignment."""
++    for image in (native, cache):
++        if image is None or not hasattr(image, 'command') or not hasattr(image, 'data'):
++            continue
++        found = image.command(0x80000034)  # LC_DYLD_CHAINED_FIXUPS
++        if found is None:
++            continue
++        dataoff, _ = struct.unpack_from('<II', image.data, found[0] + 8)
++        _, starts_offset, _, _, _, _, _ = struct.unpack_from('<7I', image.data, dataoff)
++        table = dataoff + starts_offset
++        count, = struct.unpack_from('<I', image.data, table)
++        for index in range(count):
++            relative, = struct.unpack_from('<I', image.data, table + 4 + 4 * index)
++            if not relative:
++                continue
++            _, page_size, _, _, _, _ = struct.unpack_from('<IHHQIH', image.data, table + relative)
++            if page_size in VALID_PAGE_SIZES:
++                return page_size
++    for image in (native, cache):
++        if image is None or not hasattr(image, 'segments'):
++            continue
++        non_zero = [s for s in image.segments if s.get('size') and s.get('name') != '__LINKEDIT']
++        if non_zero and any((s['va'] % PAGE) or (s['size'] % PAGE) for s in non_zero):
++            return 0x1000
++    return PAGE
++
++
+ def split_references(image):
+     found = image.command(0x1e)
+     if found is None:
+@@ -72,12 +100,14 @@ def encode_uleb(value):
+ 
+ class Layout:
+     """Fit native segments around retained kexts, preserving their relative addresses."""
+-    def __init__(self, cache, native, closure):
++    def __init__(self, cache, native, closure, page_size=None):
+         from kc_image import Image
+         self.cache, self.native = cache, native
++        self.page_size = detect_page_size(cache, native) if page_size is None else page_size
++        if self.page_size not in VALID_PAGE_SIZES:
++            raise ValueError(f'Unsupported page size: {self.page_size:#x}')
+         self.roots = {s['name']: dict(s) for s in cache.segments}
+         self.occupied = []
+-        self.occupied_named = []
+         self.retained_code = []
+         for name, (_, offset) in cache.entries.items():
+             if name == 'com.apple.kernel' or closure is not None and name not in closure:
+@@ -85,14 +115,16 @@ class Layout:
+             for segment in Image(cache.data, offset).segments:
+                 if segment['size'] and segment['name'] != '__LINKEDIT':
+                     self.occupied.append((segment['va'], segment['va'] + segment['size']))
+-                    self.occupied_named.append((segment['va'], segment['va'] + segment['size'],
+-                                                segment['name'], name))
+                 if segment['name'] == '__TEXT_EXEC' and segment['filesize']:
+                     self.retained_code.append((segment['va'], segment['va'] + segment['filesize'], name))
+         self.placements = {}
++        self.mapped = {}
+         self.cursor = align(max(len(cache.data), max(s['va'] + s['size'] - cache.base
+                                                   for s in cache.segments)))
+-        self.reserve('__TEXT', self.hole('__PRELINK_TEXT', self.segment('__TEXT')['size']))
++        # Native __TEXT (the entry's header, constants and strings) goes into a hole of the original __PRELINK_TEXT. The linker
++        # pads the segment to a 16 KiB multiple, and a retained kext may begin inside that padding: the hole only has to hold the
++        # segment's sections, and the segment is then mapped as the whole kernel pages (page_size) below the next retained segment.
++        self.place_text()
+         const = self.roots['__DATA_CONST']
+         self.reserve('__DATA_CONST', const['va'])
+         self.reserve('__LASTDATA_CONST', align(self.end('__DATA_CONST')))
+@@ -108,29 +140,14 @@ class Layout:
+         # The old kernel boot segment and prelink XML are replaceable, provided
+         # no retained kext uses them. Move XML into its own mapping below.
+         if code_end > self.roots['__DATA']['va']:
+-            kept = sorted(((end - begin, name) for begin, end, name in self.retained_code),
+-                          reverse=True)
+-            print(f'PRELLINK_LAYOUT code_va={code["va"]:#x} end_kept={align(end_kept):#04x} '
+-                  f'code_end={code_end:#x} data_va={self.roots["__DATA"]["va"]:#x} '
+-                  f'excess={code_end - self.roots["__DATA"]["va"]:#x} '
+-                  f'txt={self.segment("__TEXT_EXEC")["size"]:#x} kld={self.segment("__KLD")["size"]:#x}',
+-                  file=sys.stderr)
+-            print(f'PRELLINK_KEPT_CODE total={sum(size for size, _ in kept)} modules={len(kept)}',
+-                  file=sys.stderr)
+-            for size, name in kept[:40]:
+-                print(f'PRELLINK_KEPT {size:9d} {name}', file=sys.stderr)
+-            for begin, end, seg, name in sorted(self.occupied_named, key=lambda item: item[1],
+-                                                  reverse=True)[:25]:
+-                print(f'PRELLINK_TOP {end:#x} {begin:#x} {seg} {name}', file=sys.stderr)
+-            for begin, end, name in sorted(self.retained_code, key=lambda item: item[1],
+-                                            reverse=True)[:25]:
+-                print(f'PRELLINK_CODE_TOP {end:#x} {begin:#x} {name}', file=sys.stderr)
+-            raise ValueError('Native code would collide with collection data')
+-        print(f'PRELLINK_LAYOUT_OK code_end={code_end:#x} data_va={self.roots["__DATA"]["va"]:#x} '
+-              f'headroom={self.roots["__DATA"]["va"] - code_end:#x}', file=sys.stderr)
++            raise ValueError(
++                f'Native code would collide with collection data: '
++                f'code_end={code_end:#x} > data_va={self.roots["__DATA"]["va"]:#x} '
++                f'(excess={code_end - self.roots["__DATA"]["va"]:#x})'
++            )
+         self.roots.pop('__TEXT_BOOT_EXEC', None)
+         code['size'] = code['filesize'] = code_end - code['va']
+-        self.reserve('__DATA', self.roots['__DATA']['va'])
++        data_deferred = self.place_data()
+         link = self.roots['__LINKEDIT']
+         for name in ('__LINKINFO', '__LINKEDIT'):
+             self.reserve(name, self.allocate(self.segment(name)['size']))
+@@ -151,6 +168,12 @@ class Layout:
+             self.reserve(name, address)
+             self.roots[name] = dict(segment, va=address, fileoff=address-cache.base,
+                                     filesize=segment['size'])
++        if data_deferred:
++            segment = self.segment('__DATA')
++            address = self.allocate(segment['size'])
++            self.reserve('__DATA', address)
++            self.roots['__NATIVE_DATA'] = dict(segment, name='__NATIVE_DATA', va=address,
++                                               fileoff=address - cache.base, filesize=segment['size'])
+         # Zero-sized markers have distinct semantics even when their old
+         # addresses alias a real segment. Relocate them by section ordinal.
+         for segment in native.segments:
+@@ -158,11 +181,57 @@ class Layout:
+                 continue
+             if segment['size']:
+                 raise ValueError(f'Unclassified native segment {segment["name"]}')
+-            address = self.end('__DATA') if segment['name'] == '__PRELINK_DATA' else self.end('__KLD')
++            if segment['name'] == '__PRELINK_DATA':
++                # Zero-sized marker stays at the start of root __DATA even when
++                # native __DATA is deferred to a separate __NATIVE_DATA segment.
++                address = self.roots['__DATA']['va']
++            else:
++                address = self.end('__KLD')
+             self.reserve(segment['name'], address)
+         self.size = self.cursor
+         self.validate()
+ 
++    def place_data(self):
++        """Place native __DATA in a file-backed free hole of root __DATA, or defer to a dedicated RW root segment."""
++        size = self.segment('__DATA')['size']
++        data_root = self.roots['__DATA']
++        try:
++            address = self.hole('__DATA', size)
++        except ValueError:
++            return True
++        if address + size > data_root['va'] + data_root.get('filesize', data_root['size']):
++            return True
++        self.reserve('__DATA', address)
++        return False
++
++    def place_text(self):
++        """Place native __TEXT in __PRELINK_TEXT.
++
++        Prefer a hole that holds whole kernel pages (page_size) below the next
++        retained kext. If __PRELINK_TEXT has no hole wide enough for full
++        page_size padding (as in coalesced collections where retained kext
++        __TEXT headers pack at sub-page offsets inside the same read-only root
++        mapping), fall back to fitting the used sections on whole 4 KiB pages
++        below the next retained segment.
++        """
++        page_size = getattr(self, 'page_size', PAGE)
++        used = self.used('__TEXT')
++        needed = align(used, page_size)
++        try:
++            address = self.hole('__PRELINK_TEXT', needed)
++            granularity = page_size
++        except ValueError:
++            if page_size == 0x1000:
++                raise
++            address = self.hole('__PRELINK_TEXT', used)
++            granularity = 0x1000
++        self.reserve('__TEXT', address)
++        room = self.room('__PRELINK_TEXT', address)
++        self.mapped['__TEXT'] = min(self.segment('__TEXT')['size'], room // granularity * granularity)
++        if used > self.mapped['__TEXT']:
++            raise ValueError(f'No room for {used:#x} bytes in __PRELINK_TEXT: {self.mapped["__TEXT"]:#x} bytes of whole pages are free')
++        return used, room
++
+     def segment(self, name):
+         return next(s for s in self.native.segments if s['name'] == name)
+ 
+@@ -174,21 +243,41 @@ class Layout:
+     def reserve(self, name, address):
+         self.placements[name] = address
+ 
++    def span(self, name):
++        """Bytes of a native segment in the collection: its size, or for __TEXT what the hole lets it map."""
++        return self.mapped.get(name, self.segment(name)['size'])
++
++    def used(self, name):
++        """Bytes from a native segment's start to the end of its last section (its size when it has none)."""
++        segment = self.segment(name)
++        ends = [s['va'] + s['size'] - segment['va'] for s in getattr(self.native, 'sections', [])
++                if s.get('segment') == name and s['size']]
++        return max(ends) if ends else segment['size']
++
++    def room(self, root_name, address):
++        """Free bytes from address to the next retained segment, or to the root's end."""
++        root = self.roots[root_name]
++        limit = root['va'] + root['size']
++        return min([limit] + [begin for begin, end in self.occupied if begin >= address]) - address
++
+     def end(self, name):
+-        return self.placements[name] + self.segment(name)['size']
++        return self.placements[name] + self.span(name)
+ 
+     def hole(self, root_name, size):
+         root = self.roots[root_name]
+         cursor, limit = root['va'], root['va'] + root['size']
++        largest = 0
+         for begin, end in sorted(self.occupied):
+             if end <= cursor or begin >= limit:
+                 continue
+             if align(cursor) + size <= begin:
+                 return align(cursor)
++            largest = max(largest, begin - align(cursor))
+             cursor = max(cursor, end)
+         if align(cursor) + size <= limit:
+             return align(cursor)
+-        raise ValueError(f'No room for {size:#x} bytes in {root_name}')
++        largest = max(largest, limit - align(cursor))
++        raise ValueError(f'No room for {size:#x} bytes in {root_name}: the largest free run is {largest:#x} bytes')
+ 
+     def translate(self, address):
+         matches = [s for s in self.native.segments if s['va'] <= address < s['va'] + s['size']]
+@@ -218,6 +307,7 @@ class Layout:
+         return self.placements[segment['name']] - self.cache.base + old_offset - segment['fileoff']
+ 
+     def validate(self):
++        page_size = getattr(self, 'page_size', PAGE)
+         placed = []
+         for segment in self.native.segments:
+             if not segment['size']:
+@@ -225,8 +315,24 @@ class Layout:
+             begin, end = self.placements[segment['name']], self.end(segment['name'])
+             if begin % PAGE:
+                 raise ValueError('Unaligned native segment')
++            if segment['name'] == '__TEXT':
++                if (end - begin) % 0x1000:
++                    raise ValueError('Native __TEXT mapped span is not page-aligned')
++                prelink_root = self.roots.get('__PRELINK_TEXT')
++                in_prelink = (prelink_root is not None and
++                              prelink_root['va'] <= begin and end <= prelink_root['va'] + prelink_root['size'])
++                if not in_prelink:
++                    if (end - begin) % page_size:
++                        raise ValueError('Native __TEXT mapped span is not page-aligned')
++                    text_start_page = begin // page_size
++                    text_end_page = (end + page_size - 1) // page_size
++                    for b, e in self.occupied:
++                        occ_start_page = b // page_size
++                        occ_end_page = (e + page_size - 1) // page_size
++                        if text_start_page < occ_end_page and occ_start_page < text_end_page:
++                            raise ValueError('Native __TEXT shares a kernel page with a retained segment')
+             if any(begin < e and b < end for b, e in self.occupied + placed):
+-                raise ValueError(f'Native {segment["name"]} overlaps a retained segment')
++                raise ValueError(f'Native {segment["name"]} ({begin:#x}..{end:#x}) overlaps a retained segment')
+             if not any(s['va'] <= begin and end <= s['va'] + s['size'] for s in self.roots.values()):
+                 raise ValueError(f'Native {segment["name"]} is outside collection mappings')
+             placed.append((begin, end))
+@@ -239,7 +345,7 @@ class Layout:
+ 
+     def describe(self):
+         return {s['name']: {'old': hex(s['va']), 'new': hex(self.placements[s['name']]),
+-                            'size': hex(s['size'])} for s in self.native.segments}
++                            'size': hex(self.span(s['name']))} for s in self.native.segments}
+ 
+ 
+ def relocate_original_stubs(data, layout):
+diff --git a/fileset_segmented.py b/fileset_segmented.py
+index 994b116..f82e56b 100644
+--- a/fileset_segmented.py
++++ b/fileset_segmented.py
+@@ -32,7 +32,8 @@ class SegmentedEmit(Emit):
+         return self.layout.translate(native)
+ 
+     def place_kernel(self):
+-        self.layout = Layout(self.cache, self.native, self.closure)
++        self.layout = Layout(self.cache, self.native, self.closure, page_size=getattr(self, 'page_size', None))
++        self.report['page_size'] = self.layout.page_size
+         self.report['segment_layout'] = self.layout.describe()
+         self.fileoff = self.layout.placements['__TEXT'] - self.cache.base
+         self.data.extend(bytes(self.layout.size - len(self.data)))
+@@ -40,8 +41,9 @@ class SegmentedEmit(Emit):
+             if not segment['size']:
+                 continue
+             at = self.layout.placements[segment['name']] - self.cache.base
+-            self.data[at:at + segment['size']] = bytes(segment['size'])
+-            source, size = segment['fileoff'], segment['filesize']
++            span = self.layout.span(segment['name'])   # __TEXT stops below the next retained segment
++            self.data[at:at + span] = bytes(span)
++            source, size = segment['fileoff'], min(segment['filesize'], span)
+             self.data[at:at + size] = self.native.data[source:source + size]
+         old_info = next(s for s in self.cache.segments if s['name'] == '__PRELINK_INFO')
+         new_info = self.layout.roots['__PRELINK_INFO']
+@@ -230,6 +232,10 @@ class SegmentedEmit(Emit):
+                 address = self.layout.placements[name]
+                 struct.pack_into('<Q', blob, 24, address)
+                 struct.pack_into('<Q', blob, 40, address-self.cache.base if segment['filesize'] else 0)
++                span = self.layout.span(name)
++                if span < segment['size']:   # __TEXT mapped below the next retained segment: its command says what is mapped
++                    struct.pack_into('<Q', blob, 32, span)
++                    struct.pack_into('<Q', blob, 48, min(segment['filesize'], span))
+                 if name == '__LINKEDIT':
+                     size = self.layout.table_end - (address-self.cache.base)
+                     struct.pack_into('<Q', blob, 32, size)
+@@ -363,7 +369,7 @@ class SegmentedEmit(Emit):
+         for name, segment in self.layout.roots.items():
+             if name in original_names:
+                 continue
+-            source = self.layout.segment(name)
++            source = self.layout.segment('__DATA' if name == '__NATIVE_DATA' else name)
+             maxprot, initprot = struct.unpack_from('<II', self.native.data, source['command_offset']+56)
+             rebuilt.append(struct.pack('<II16sQQQQIIII', LC_SEGMENT_64, 72, name.encode().ljust(16,b'\0'),
+                                        segment['va'], segment['size'], segment['fileoff'], segment['filesize'],

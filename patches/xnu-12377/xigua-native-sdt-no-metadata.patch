@@ -2,7 +2,7 @@ diff --git a/osfmk/mach/machine/sdt.h b/osfmk/mach/machine/sdt.h
 index 164e8f3..2085f50 100644
 --- a/osfmk/mach/machine/sdt.h
 +++ b/osfmk/mach/machine/sdt.h
-@@ -32,7 +32,8 @@
+@@ -32,6 +32,7 @@
  
  #ifdef KERNEL
  

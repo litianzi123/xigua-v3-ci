@@ -396,6 +396,8 @@ jobs:
           # Put Linux runtime script in place BEFORE tree assemble and prepare-data-seed
           cp ../device/scripts/build-xigua-v4-runtime-linux.py ../device/scripts/build-xigua-v4-runtime.py
           cp ../device/scripts/build-xigua-v4-runtime-linux.py scripts/build-xigua-v4-runtime.py
+          cp ../device/scripts/patch-xnu-entry-probe.py "$GITHUB_WORKSPACE/${{ env.WORK }}/tree/scripts/patch-xnu-entry-probe.py"
+          sudo ln -sf /usr/lib/llvm-18/bin/ld.lld /usr/local/bin/ld.lld
 
           ./unixnu defconfig xigua_ios27_defconfig -D ../device
           ./unixnu fetch -D ../device
