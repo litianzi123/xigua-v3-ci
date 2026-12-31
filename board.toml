@@ -53,7 +53,7 @@ archives = [
   "build-adreno740-accelerator.py",
   "component:AppleKeyStoreState",
   "build-xigua-v4-kernel.py",
-  "build-fileset-release-reference.py --tree . --lto",
+  "build-fileset-release-reference.py --tree .",
 ]
 
 [kernel.prelink]
